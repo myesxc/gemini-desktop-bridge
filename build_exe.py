@@ -128,6 +128,7 @@ def main() -> int:
         "auto_reviewer",
         "bridge",
         "gui_console",
+        "i18n",
         "interactive_shell",
         "mcp_manager",
         "mcp_stdio_client",

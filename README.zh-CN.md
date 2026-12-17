@@ -42,7 +42,8 @@
    - 支持 `off`、`strict`（保守模式：仅 `low` 只读操作放行）、`balanced`（平衡模式：常规开发测试放行，高危或存疑转人工）与自定义偏好。
    - 原生支持 **OpenAI 兼容接口**、**Anthropic Messages**、**Google Gemini** 三种协议，API Key 独立隔离于 `.auto_review_secret.json`。
    - **代码级安全护栏**：凡命中静态高危特征或模型评定 `high` 风险，代码层强制降级转交人工图形弹窗；超时或异常一律安全回退人工弹窗。
-4. **高 DPI 自适应六页签控制台与置顶审批弹窗**
+4. **多语言（中/英跟随系统）高 DPI 六页签控制台与置顶审批弹窗**
+   - **系统显示语言自动跟随 (`i18n.py`)**：自动读取操作系统界面语言并在**简体中文**与**英语 (English)** 之间自适应切换（亦可通过环境变量 `GDB_LANG=en|zh` 手动指定）。
    - 置顶审批卡片弹窗：底部操作按钮栏优先锚定并动态锁定弹窗最低尺寸，确保在多条预警、多目录工作区或调整窗口大小时关键按钮始终完整可见（提供 **允许一次 / 本会话允许 / 加入白名单 / 拒绝执行**）。
    - 六页签守护控制台（内置高 DPI 缩放感知与最低窗口宽度保护）：**监控与会话**、**待审命令**、**命令红线**（含规则沙盘测试器）、**命令白名单**、**代我审核 (AI)**、**MCP 服务**（支持 Claude Desktop / Cursor `mcpServers` JSON 一键粘贴导入、密钥隔离存储 `.mcp_secrets.json` 及在线 Tool Inspector 试运行沙盘）。
 
@@ -81,7 +82,7 @@ python daemon.py --seed --once
 四套自包含测试均在独立临时目录中运行，不会影响真实的 `%USERPROFILE%\.gemini` 会话：
 
 ```cmd
-python -m py_compile workspace_resolver.py mcp_manager.py policy_engine.py auto_reviewer.py gui_console.py daemon.py bridge.py interactive_shell.py build_exe.py
+python -m py_compile i18n.py workspace_resolver.py mcp_manager.py policy_engine.py auto_reviewer.py gui_console.py daemon.py bridge.py interactive_shell.py build_exe.py
 python test_roundtrip.py
 python test_interactive.py
 python test_daemon_policy.py
@@ -93,7 +94,8 @@ python test_mcp_gui.py
 ```text
 gemini-desktop-bridge/
   daemon.py               # 单进程统一守护服务入口（MCP + ConPTY + GUI）
-  gui_console.py          # 高 DPI 自适应 Tkinter 六页签控制台与置顶安全审批弹窗
+  gui_console.py          # 中英双语高 DPI Tkinter 六页签控制台与置顶安全审批弹窗
+  i18n.py                 # 操作系统显示语言自动检测与中英双语词典
   workspace_resolver.py   # 读取 Gemini connected_folders.json 映射 c_* 会话与真实选定工作区
   mcp_manager.py          # 双协议 MCP 管理器（stdio 常驻连接池 + Streamable HTTP + 密钥隔离 + JSON 导入）
   policy_engine.py        # 命令拆壳解析、命令红线、分段白名单与审批工单队列

@@ -270,9 +270,14 @@ def test_gui_smoke() -> None:
     )
     root = tk.Tk()
     root.withdraw()
-    app = gui_console.BridgeConsoleWindow(svc, root=root)
+    app = gui_console.BridgeConsoleWindow(svc, root=root, lang="zh")
     app.refresh_all_views()
     check("Gemini Desktop Bridge" in root.title(), "GUI window title updated to Gemini Desktop Bridge")
+    check("myesxc" in app.footer_author_lbl.cget("text"), "Footer displays GitHub author @myesxc")
+    check(
+        "github.com/myesxc/gemini-desktop-bridge" in app.footer_link_lbl.cget("text"),
+        "Footer displays clickable project GitHub repository URL",
+    )
     min_w, min_h = root.minsize()
     check(
         min_w >= app._top_bar.winfo_reqwidth() and min_w >= 860 and min_h >= 560,
@@ -280,7 +285,14 @@ def test_gui_smoke() -> None:
     )
     app.sandbox_cmd_var.set('cmd /c "format D:"')
     app._run_sandbox_test()
-    check("红线硬拦截" in app.sandbox_res_var.get(), "GUI sandbox tester accurately flags wrapped redline")
+    check("红线硬拦截" in app.sandbox_res_var.get(), "GUI sandbox tester accurately flags wrapped redline (zh)")
+
+    # Verify live switch to English UI (`en`) + approval popup in English
+    app.set_language("en")
+    check("Unified Guardian Console" in root.title(), "GUI dynamically switches window title to English")
+    app.sandbox_cmd_var.set('cmd /c "format D:"')
+    app._run_sandbox_test()
+    check("Redline Block" in app.sandbox_res_var.get(), "GUI sandbox tester localizes verdict in English (en)")
 
     # Regression test: heavy-content approval popup must keep bottom buttons anchored & unclipped even at minsize
     now_ts = time.time()
@@ -298,23 +310,25 @@ def test_gui_smoke() -> None:
         command="cd /d D:\\project && " + " && ".join(f"echo step-{i}-long-command-segment" for i in range(12)),
         redacted_command="cd /d D:\\project && " + " && ".join(f"echo step-{i}-long-command-segment" for i in range(12)),
         high_risk=True,
-        risk_reasons=["包含文件/目录删除操作", "包含脚本动态执行特征", "跨多目录复合命令操作"],
-        proposal={"can_persist_prefix": True, "prefix": "git checkout", "reason": "包含复合管道/重定向/变量展开，需谨慎放行"},
+        risk_reasons=["包含文件/目录删除操作", "包含内联脚本或动态代码执行"],
+        proposal={"can_persist_prefix": True, "prefix": "git checkout", "reason": "可安全提取命令前缀 `git checkout` 加入白名单"},
         created_at=now_ts,
         expires_at=now_ts + 300.0,
-        escalation_note="🤖 代我审核转交人工 (ICOM): 命令包含多段复合操作及历史分支变更，虽在工作区内但影响较大，需人工确认。",
+        escalation_note="🤖 AI Auto-Review escalated (ICOM): Multi-step branch modification requires human confirmation.",
     )
     with app.engine._lock:
         app.engine._pending_tickets[heavy_ticket.ticket_id] = heavy_ticket
     app.popup.show_or_refresh()
     pwin = app.popup.win
     check(pwin is not None and pwin.winfo_exists(), "Approval popup window created")
+    check("Command Security Approval" in pwin.title(), "Approval popup renders in English when lang=en")
     check(app.popup._btns_frame.pack_info().get("side") == "bottom", "Approval popup buttons are bottom-anchored first")
     p_min_w, p_min_h = pwin.minsize()
     pwin.geometry(f"{p_min_w}x{p_min_h}+40+40")
     pwin.update_idletasks()
     btns_children = app.popup._btns_frame.winfo_children()
-    check(len(btns_children) == 4, "All 4 approval action buttons created")
+    btn_texts = [b.cget("text") for b in btns_children]
+    check(len(btns_children) == 4 and "✓ Allow Once" in btn_texts and "✕ Deny" in btn_texts, "All 4 English approval buttons created")
     btns_bottom = app.popup._btns_frame.winfo_y() + app.popup._btns_frame.winfo_height()
     outer_h = app.popup._outer_frame.winfo_height()
     check(
@@ -326,7 +340,7 @@ def test_gui_smoke() -> None:
 
     root.update_idletasks()
     app._on_close()
-    print(f"[ok] GUI 6-tab console & popup verified (console_min={min_w}x{min_h}, popup_min={p_min_w}x{p_min_h})")
+    print(f"[ok] Bilingual GUI (zh/en), footer & popup verified (console_min={min_w}x{min_h}, popup_min={p_min_w}x{p_min_h})")
 
 
 def test_gemini_connected_folders_resolution() -> None:

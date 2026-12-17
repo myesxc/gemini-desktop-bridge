@@ -2,17 +2,12 @@
 """Graphical Guardian Console & Topmost Approval Popup for Gemini Desktop Bridge.
 
 Pure Python standard library (`tkinter` + `ttk`), zero third-party GUI deps.
+Supports bilingual display (`zh` / `en`) automatically following the OS UI language.
 Provides:
-1. Topmost non-blocking Graphical Command Approval Popup (`允许一次` / `本会话允许` /
-   `加入白名单` / `拒绝执行`) with risk badges, AI Auto-Review escalation notes,
-   DPI-aware minimum sizing, and countdown timer.
-2. 6-tab Guardian Daemon Console (`Gemini Desktop Bridge`):
-   - 监控与会话 (Active Gemini sessions, connected workspaces, ConPTY terminals, live logs)
-   - 待审命令 (Pending approval queue inspector & quick actions)
-   - 命令红线 (Built-in + custom Redline rules + interactive Command Sandbox Tester)
-   - 命令白名单 (Safe prefix/exact/regex Whitelist rules + Session grants manager)
-   - 代我审核 (AI) (Multi-protocol LLM settings, model fetcher, connection test, audit table)
-   - MCP 服务 (Dual-protocol stdio + Streamable HTTP MCP config, JSON import, Tool Inspector)
+1. Topmost non-blocking Graphical Command Approval Popup (`Allow Once` / `Allow Session` /
+   `Whitelist` / `Deny`) with bottom-anchored buttons, risk badges, AI Auto-Review
+   escalation notes, DPI-aware minimum sizing, and countdown timer.
+2. 6-tab Guardian Daemon Console (`Gemini Desktop Bridge`) with author & GitHub footer.
 """
 
 from __future__ import annotations
@@ -24,10 +19,13 @@ import queue
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Dict, List, Optional, Tuple
 
+import bridge
+import i18n
 import mcp_manager
 import policy_engine
 import workspace_resolver
@@ -40,37 +38,39 @@ except ImportError:
 
 APP_DISPLAY_NAME = "Gemini Desktop Bridge"
 
-SAFE_READONLY_PRESETS = [
-    ("prefix", "echo", "只读回显"),
-    ("prefix", "cd", "目录查看/切换"),
-    ("prefix", "where", "查找可执行文件路径"),
-    ("prefix", "whoami", "当前用户查询"),
-    ("prefix", "git status", "Git 状态查看"),
-    ("prefix", "git diff", "Git 差异查看"),
-    ("prefix", "git log", "Git 提交历史"),
-    ("prefix", "git branch", "Git 分支列表"),
+SAFE_READONLY_PRESET_KEYS = [
+    ("prefix", "echo", "preset_echo"),
+    ("prefix", "cd", "preset_cd"),
+    ("prefix", "where", "preset_where"),
+    ("prefix", "whoami", "preset_whoami"),
+    ("prefix", "git status", "preset_git_status"),
+    ("prefix", "git diff", "preset_git_diff"),
+    ("prefix", "git log", "preset_git_log"),
+    ("prefix", "git branch", "preset_git_branch"),
 ]
-
-POLICY_LABELS = {
-    "ask": "ask (按需审核 / 代审)",
-    "allowlist": "allowlist (仅白名单放行)",
-    "allow_all": "allow_all (全部放行·红线仍拦截)",
-    "deny_all": "deny_all (全部拒绝)",
-}
-LABEL_TO_POLICY = {v: k for k, v in POLICY_LABELS.items()}
-
-AUTO_REVIEW_LABELS = {
-    "off": "off (关闭代审)",
-    "strict": "strict (保守模式·仅低风险放行)",
-    "balanced": "balanced (平衡模式·常规开发放行)",
-}
-LABEL_TO_AUTO_REVIEW = {v: k for k, v in AUTO_REVIEW_LABELS.items()}
 
 PROVIDER_DEFAULTS = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
 }
+
+
+def get_policy_labels(lang: str) -> Dict[str, str]:
+    return {
+        "ask": i18n.tr(lang, "pol_ask"),
+        "allowlist": i18n.tr(lang, "pol_allowlist"),
+        "allow_all": i18n.tr(lang, "pol_allow_all"),
+        "deny_all": i18n.tr(lang, "pol_deny_all"),
+    }
+
+
+def get_auto_review_labels(lang: str) -> Dict[str, str]:
+    return {
+        "off": i18n.tr(lang, "ar_off"),
+        "strict": i18n.tr(lang, "ar_strict"),
+        "balanced": i18n.tr(lang, "ar_balanced"),
+    }
 
 
 def enable_high_dpi() -> None:
@@ -103,19 +103,16 @@ def build_app_photo_icon(master: tk.Misc) -> Optional[tk.PhotoImage]:
         emerald = "#34d399"
         white = "#f8fafc"
 
-        # Fill rounded-square base
         img.put(bg, to=(2, 2, 30, 30))
         img.put(border, to=(4, 1, 28, 2))
         img.put(border, to=(4, 30, 28, 31))
         img.put(border, to=(1, 4, 2, 28))
         img.put(border, to=(30, 4, 31, 28))
 
-        # Left & right terminal/bridge pillars + glowing center link bar
         img.put(cyan, to=(6, 9, 10, 23))
         img.put(emerald, to=(22, 9, 26, 23))
         img.put(white, to=(10, 14, 22, 18))
 
-        # Center Gemini diamond spark
         img.put(cyan, to=(14, 11, 18, 21))
         img.put(white, to=(15, 13, 17, 19))
         return img
@@ -138,14 +135,25 @@ def bind_auto_wrap(label: tk.Widget, pad: int = 24, min_wrap: int = 240) -> None
 class ApprovalPopupWindow:
     """Topmost graphical approval dialog positioned near the bottom-right corner."""
 
-    def __init__(self, root: tk.Tk, engine: policy_engine.PolicyEngine, on_resolved_cb, icon_img=None):
+    def __init__(self, root: tk.Tk, engine: policy_engine.PolicyEngine, on_resolved_cb, icon_img=None, lang_getter=None):
         self.root = root
         self.engine = engine
         self.on_resolved_cb = on_resolved_cb
         self.icon_img = icon_img
+        self._lang_getter = lang_getter or (lambda: i18n.detect_system_language())
         self.win: Optional[tk.Toplevel] = None
         self.current_ticket_id: Optional[str] = None
         self._countdown_lbl: Optional[tk.Label] = None
+        self._outer_frame: Optional[tk.Frame] = None
+        self._btns_frame: Optional[tk.Frame] = None
+        self._hdr_frame: Optional[tk.Frame] = None
+
+    @property
+    def lang(self) -> str:
+        return self._lang_getter()
+
+    def _t(self, key: str, **kwargs: Any) -> str:
+        return i18n.tr(self.lang, key, **kwargs)
 
     def _px(self, val: int) -> int:
         return int(round(val * get_dpi_scale(self.root)))
@@ -159,7 +167,7 @@ class ApprovalPopupWindow:
 
     def _compact_workspace(self, raw_ws: str) -> str:
         if not raw_ws:
-            return "(未选定工作区)"
+            return self._t("ws_none")
         parts = [p.strip() for p in raw_ws.split(";") if p.strip()]
         if len(parts) <= 2 and len(raw_ws) <= 170:
             return " ; ".join(parts)
@@ -167,7 +175,7 @@ class ApprovalPopupWindow:
         if len(head_two) > 150:
             head_two = head_two[:147] + "..."
         extra = len(parts) - 2
-        return f"{head_two} (共 {len(parts)} 个目录)" if extra > 0 else head_two
+        return self._t("pop_ws_more", head=head_two, n=len(parts)) if extra > 0 else head_two
 
     def show_or_refresh(self) -> None:
         tickets = self.engine.get_pending_tickets()
@@ -188,7 +196,7 @@ class ApprovalPopupWindow:
         self.current_ticket_id = head.ticket_id
         win = tk.Toplevel(self.root)
         self.win = win
-        win.title(f"{APP_DISPLAY_NAME} · 命令安全审批")
+        win.title(self._t("win_title_popup", app=APP_DISPLAY_NAME))
         if self.icon_img is not None:
             try:
                 win.iconphoto(False, self.icon_img)
@@ -217,7 +225,7 @@ class ApprovalPopupWindow:
 
         tk.Button(
             btns,
-            text="✕ 拒绝执行",
+            text=self._t("pop_btn_deny"),
             bg="#dc2626",
             fg="#ffffff",
             activebackground="#ef4444",
@@ -232,7 +240,7 @@ class ApprovalPopupWindow:
 
         tk.Button(
             btns,
-            text="✓ 允许一次",
+            text=self._t("btn_allow_once"),
             bg="#16a34a",
             fg="#ffffff",
             activebackground="#22c55e",
@@ -247,7 +255,7 @@ class ApprovalPopupWindow:
 
         tk.Button(
             btns,
-            text="本会话允许",
+            text=self._t("btn_allow_session"),
             bg="#2563eb",
             fg="#ffffff",
             activebackground="#3b82f6",
@@ -265,7 +273,7 @@ class ApprovalPopupWindow:
             short_p = p_str if len(p_str) <= 18 else (p_str[:16] + "..")
             tk.Button(
                 btns,
-                text=f"加入白名单 [{short_p}]",
+                text=self._t("pop_btn_wl_prefix", p=short_p),
                 bg="#334155",
                 fg="#f1f5f9",
                 activebackground="#475569",
@@ -280,7 +288,7 @@ class ApprovalPopupWindow:
         elif head.proposal.get("can_persist_exact"):
             tk.Button(
                 btns,
-                text="精确命令加白",
+                text=self._t("pop_btn_wl_exact"),
                 bg="#334155",
                 fg="#f1f5f9",
                 activebackground="#475569",
@@ -296,10 +304,11 @@ class ApprovalPopupWindow:
         # 2. Pack proposal hint right above the bottom buttons
         wrap_labels: List[tk.Label] = []
         init_wrap = self._px(540)
-        prop_reason = self._compact_text(str(head.proposal.get("reason", "")), 160)
+        raw_prop = i18n.localize_engine_text(str(head.proposal.get("reason", "")), self.lang)
+        prop_reason = self._compact_text(raw_prop, 160)
         prop_lbl = tk.Label(
             outer,
-            text=f"规则提示: {prop_reason}",
+            text=self._t("pop_prop_line", reason=prop_reason),
             bg="#0f172a",
             fg="#94a3b8",
             anchor="w",
@@ -327,14 +336,14 @@ class ApprovalPopupWindow:
         self._update_countdown(head, total)
 
         src_label = (
-            "交互终端 (.shell)"
+            self._t("pop_src_shell")
             if head.source == "shell"
-            else ("外部 MCP 调用 (.mcp)" if head.tool == "mcp_call" else "MCP 内置工具 (.mcp)")
+            else (self._t("pop_src_mcp_ext") if head.tool == "mcp_call" else self._t("pop_src_mcp_builtin"))
         )
         badge_bg = "#dc2626" if head.high_risk else "#2563eb"
         tk.Label(
             hdr,
-            text=f" 待审批 1/{total} · {src_label} ",
+            text=self._t("pop_badge", total=total, src=src_label),
             bg=badge_bg,
             fg="#ffffff",
             font=("Microsoft YaHei UI", 9, "bold"),
@@ -344,11 +353,13 @@ class ApprovalPopupWindow:
 
         # 4. High-risk banner (compact & auto-wrapped)
         if head.high_risk:
-            raw_reasons = "；".join(head.risk_reasons) if head.risk_reasons else "包含敏感或高风险操作特征"
+            sep = "; " if self.lang == "en" else "；"
+            loc_reasons = [i18n.localize_engine_text(r, self.lang) for r in (head.risk_reasons or [])]
+            raw_reasons = sep.join(loc_reasons) if loc_reasons else self._t("pop_hr_default")
             reasons = self._compact_text(raw_reasons, 180)
             hr_lbl = tk.Label(
                 outer,
-                text=f"⚠ 高危预警：{reasons}",
+                text=self._t("pop_hr_banner", reasons=reasons),
                 bg="#450a0a",
                 fg="#fca5a5",
                 anchor="w",
@@ -383,7 +394,7 @@ class ApprovalPopupWindow:
 
         # 6. Session ID & Configured Workspace info
         ws_text = self._compact_workspace(head.display_workspace)
-        ws_line = f"会话 ID: {head.session_id}   |   工作区: {ws_text}"
+        ws_line = self._t("pop_ws_line", sid=head.session_id, ws=ws_text)
         ws_lbl = tk.Label(
             outer,
             text=ws_line,
@@ -415,7 +426,7 @@ class ApprovalPopupWindow:
         )
         detail_body = head.redacted_command
         if head.display_workspace and head.display_workspace.count(";") >= 2:
-            detail_body += f"\n\n# 完整工作区路径:\n# {head.display_workspace}"
+            detail_body += f"\n\n{self._t('pop_full_ws_comment')}\n# {head.display_workspace}"
         cmd_txt.insert("1.0", detail_body)
         cmd_txt.configure(state="disabled")
         cmd_scroll = ttk.Scrollbar(cmd_frame, orient="vertical", command=cmd_txt.yview)
@@ -450,7 +461,7 @@ class ApprovalPopupWindow:
     def _update_countdown(self, ticket: policy_engine.PendingApprovalTicket, total: int) -> None:
         if self._countdown_lbl is not None and self._countdown_lbl.winfo_exists():
             rem = max(0, int(ticket.expires_at - time.time()))
-            self._countdown_lbl.configure(text=f"超时自动拒绝: {rem}s (队列共 {total} 条)")
+            self._countdown_lbl.configure(text=self._t("pop_countdown", rem=rem, total=total))
 
     def _decide(self, ticket_id: str, approved: bool, scope: str) -> None:
         self.engine.resolve_ticket(ticket_id, approved=approved, scope=scope)
@@ -472,7 +483,7 @@ class ApprovalPopupWindow:
 class BridgeConsoleWindow:
     """Main 6-tab Guardian Daemon Console for Gemini Desktop Bridge."""
 
-    def __init__(self, daemon_service, root: Optional[tk.Tk] = None):
+    def __init__(self, daemon_service, root: Optional[tk.Tk] = None, lang: Optional[str] = None):
         enable_high_dpi()
         self.daemon = daemon_service
         self.engine: policy_engine.PolicyEngine = daemon_service.approver
@@ -481,7 +492,16 @@ class BridgeConsoleWindow:
         self.root = root or tk.Tk()
         self._dpi_scale = get_dpi_scale(self.root)
 
-        self.root.title(f"{APP_DISPLAY_NAME} · 统一守护控制台 (MCP + ConPTY + 安全审批)")
+        cfg_lang = daemon_service.cfg.get("language") if isinstance(daemon_service.cfg, dict) else None
+        explicit_lang = lang or (cfg_lang if cfg_lang and str(cfg_lang).lower() != "auto" else None)
+        self._follow_system_lang = explicit_lang is None
+        self.lang = i18n.detect_system_language(explicit_lang)
+        self._policy_labels = get_policy_labels(self.lang)
+        self._label_to_policy = {v: k for k, v in self._policy_labels.items()}
+        self._ar_labels = get_auto_review_labels(self.lang)
+        self._label_to_ar = {v: k for k, v in self._ar_labels.items()}
+
+        self.root.title(self._t("win_title_main", app=APP_DISPLAY_NAME))
         self._icon_img = build_app_photo_icon(self.root)
         if self._icon_img is not None:
             try:
@@ -493,8 +513,15 @@ class BridgeConsoleWindow:
         self._dirty_state = True
         self._closing = False
         self._current_mcp_tools: List[Dict[str, Any]] = []
+        self._ui_containers: List[tk.Widget] = []
 
-        self.popup = ApprovalPopupWindow(self.root, self.engine, self.mark_dirty, icon_img=self._icon_img)
+        self.popup = ApprovalPopupWindow(
+            self.root,
+            self.engine,
+            self.mark_dirty,
+            icon_img=self._icon_img,
+            lang_getter=lambda: self.lang,
+        )
 
         # Hook callbacks into engine, reviewer, mcp_mgr, and daemon
         self.engine.set_gui_presenter(lambda _ticket: self.mark_dirty())
@@ -505,14 +532,58 @@ class BridgeConsoleWindow:
 
         self._setup_styles()
         self._build_ui()
-        self._apply_window_geometry_and_minsize()
+        self._apply_window_geometry_and_minsize(initial=True)
         self.refresh_all_views()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(150, self._periodic_tick)
 
+    def _t(self, key: str, **kwargs: Any) -> str:
+        return i18n.tr(self.lang, key, **kwargs)
+
     def _px(self, val: int) -> int:
         return int(round(val * self._dpi_scale))
+
+    def set_language(self, new_lang: str) -> None:
+        """Dynamically switch UI language (e.g. when OS display language changes)."""
+        norm = "zh" if str(new_lang).lower().startswith("zh") else "en"
+        if norm == self.lang:
+            return
+        saved_logs = ""
+        if hasattr(self, "log_text") and self.log_text.winfo_exists():
+            saved_logs = self.log_text.get("1.0", "end-1c")
+        active_tab = 0
+        if hasattr(self, "nb") and self.nb.winfo_exists():
+            try:
+                active_tab = self.nb.index(self.nb.select())
+            except Exception:
+                active_tab = 0
+
+        self.lang = norm
+        self._policy_labels = get_policy_labels(self.lang)
+        self._label_to_policy = {v: k for k, v in self._policy_labels.items()}
+        self._ar_labels = get_auto_review_labels(self.lang)
+        self._label_to_ar = {v: k for k, v in self._ar_labels.items()}
+        self.root.title(self._t("win_title_main", app=APP_DISPLAY_NAME))
+
+        for w in self._ui_containers:
+            if w.winfo_exists():
+                w.destroy()
+        self._ui_containers.clear()
+
+        self._build_ui()
+        if saved_logs:
+            self.log_text.configure(state="normal")
+            self.log_text.insert("1.0", saved_logs + "\n")
+            self.log_text.configure(state="disabled")
+        try:
+            self.nb.select(active_tab)
+        except Exception:
+            pass
+        self._apply_window_geometry_and_minsize(initial=False)
+        self.popup.close()
+        self.popup.show_or_refresh()
+        self.refresh_all_views()
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -541,34 +612,33 @@ class BridgeConsoleWindow:
         )
         style.configure("TNotebook.Tab", padding=(14, 7), font=("Microsoft YaHei UI", 9, "bold"))
 
-    def _apply_window_geometry_and_minsize(self) -> None:
-        """Compute strict DPI-aware minimum & initial dimensions so header/buttons/columns never clip."""
-        # Measure top bar with a realistic maximum-width status badge string first
-        sample_status = "● 运行中 · 会话 99 个 · 活跃终端 99 个"
-        self.status_var.set(sample_status)
+    def _apply_window_geometry_and_minsize(self, initial: bool = True) -> None:
+        """Compute strict DPI-aware minimum & initial dimensions so header/footer/buttons/columns never clip."""
+        self.status_var.set(self._t("sample_status"))
         self.root.update_idletasks()
 
         sw = max(1024, self.root.winfo_screenwidth())
         sh = max(720, self.root.winfo_screenheight())
 
         top_req_w = self._top_bar.winfo_reqwidth() + self._px(28)
+        foot_req_w = self._footer_bar.winfo_reqwidth() + self._px(28)
         nb_req_w = self.nb.winfo_reqwidth() + self._px(24)
         sess_btns_req_w = self._sess_btn_bar.winfo_reqwidth() + self._px(64)
         mcp_btns_req_w = self._mcp_top_bar.winfo_reqwidth() + self._px(64)
 
-        # Ensure enough width for top control bar, 6-tab bar, and 5-column session table on any DPI
-        desired_min_w = max(self._px(1040), top_req_w, nb_req_w, sess_btns_req_w, mcp_btns_req_w)
-        desired_min_h = max(self._px(580), self.root.winfo_reqheight())
+        desired_min_w = max(self._px(1040), top_req_w, foot_req_w, nb_req_w, sess_btns_req_w, mcp_btns_req_w)
+        desired_min_h = max(self._px(595), self.root.winfo_reqheight())
 
         min_w = min(max(860, sw - self._px(32)), desired_min_w)
         min_h = min(max(560, sh - self._px(72)), desired_min_h)
         self.root.minsize(min_w, min_h)
 
-        init_w = min(sw - self._px(32), max(min_w, self._px(1140)))
-        init_h = min(sh - self._px(72), max(min_h, self._px(710)))
-        pos_x = max(16, (sw - init_w) // 2)
-        pos_y = max(16, (sh - init_h) // 2 - self._px(14))
-        self.root.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+        if initial:
+            init_w = min(sw - self._px(32), max(min_w, self._px(1140)))
+            init_h = min(sh - self._px(72), max(min_h, self._px(720)))
+            pos_x = max(16, (sw - init_w) // 2)
+            pos_y = max(16, (sh - init_h) // 2 - self._px(14))
+            self.root.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
 
     def _create_scrolled_treeview(
         self,
@@ -595,20 +665,28 @@ class BridgeConsoleWindow:
     def mark_dirty(self) -> None:
         self._dirty_state = True
 
+    @staticmethod
+    def _open_project_repo(_ev=None) -> None:
+        try:
+            webbrowser.open(i18n.PROJECT_GITHUB_URL)
+        except Exception:
+            pass
+
     def _build_ui(self) -> None:
-        # Top control card header (crisp white surface with bottom border)
+        # 1. Top control card header
         header_wrap = tk.Frame(self.root, bg="#ffffff")
-        header_wrap.pack(fill="x")
+        header_wrap.pack(side="top", fill="x")
+        self._ui_containers.append(header_wrap)
 
         top = tk.Frame(header_wrap, bg="#ffffff", padx=self._px(14), pady=self._px(9))
         top.pack(fill="x")
         self._top_bar = top
 
-        # Pack right-anchored Pause/Resume button FIRST so Tkinter NEVER clips it on narrow widths!
-        self.pause_btn = ttk.Button(top, text="⏸ 暂停监听", width=12, command=self._toggle_pause)
+        # Pack right-anchored Pause/Resume button FIRST so Tkinter NEVER clips it
+        pause_txt = self._t("btn_resume") if self.daemon.paused else self._t("btn_pause")
+        self.pause_btn = ttk.Button(top, text=pause_txt, width=12, command=self._toggle_pause)
         self.pause_btn.pack(side="right", padx=(self._px(10), 0))
 
-        # Brand badge + live runtime status pill
         brand_pill = tk.Label(
             top,
             text=" GDB ",
@@ -620,7 +698,7 @@ class BridgeConsoleWindow:
         )
         brand_pill.pack(side="left", padx=(0, self._px(8)))
 
-        self.status_var = tk.StringVar(value="● 守护服务运行中")
+        self.status_var = tk.StringVar(value="")
         self.status_lbl = tk.Label(
             top,
             textvariable=self.status_var,
@@ -634,28 +712,28 @@ class BridgeConsoleWindow:
 
         tk.Frame(top, bg="#e2e8f0", width=1, height=self._px(22)).pack(side="left", padx=(0, self._px(14)))
 
-        tk.Label(top, text="命令审批策略:", bg="#ffffff", fg="#334155", font=("Microsoft YaHei UI", 9)).pack(
+        tk.Label(top, text=self._t("lbl_policy"), bg="#ffffff", fg="#334155", font=("Microsoft YaHei UI", 9)).pack(
             side="left"
         )
-        self.policy_var = tk.StringVar(value=POLICY_LABELS.get(self.engine.policy, POLICY_LABELS["ask"]))
+        self.policy_var = tk.StringVar(value=self._policy_labels.get(self.engine.policy, self._policy_labels["ask"]))
         pol_cb = ttk.Combobox(
             top,
             textvariable=self.policy_var,
-            values=list(POLICY_LABELS.values()),
+            values=list(self._policy_labels.values()),
             state="readonly",
-            width=25,
+            width=26,
         )
         pol_cb.pack(side="left", padx=(self._px(5), self._px(14)))
         pol_cb.bind("<<ComboboxSelected>>", self._on_policy_selected)
 
-        tk.Label(top, text="AI 代我审核:", bg="#ffffff", fg="#334155", font=("Microsoft YaHei UI", 9)).pack(
-            side="left"
-        )
-        self.ar_top_var = tk.StringVar(value=AUTO_REVIEW_LABELS.get(self.reviewer.mode, AUTO_REVIEW_LABELS["off"]))
+        tk.Label(
+            top, text=self._t("lbl_autoreview_top"), bg="#ffffff", fg="#334155", font=("Microsoft YaHei UI", 9)
+        ).pack(side="left")
+        self.ar_top_var = tk.StringVar(value=self._ar_labels.get(self.reviewer.mode, self._ar_labels["off"]))
         ar_cb = ttk.Combobox(
             top,
             textvariable=self.ar_top_var,
-            values=list(AUTO_REVIEW_LABELS.values()),
+            values=list(self._ar_labels.values()),
             state="readonly",
             width=26,
         )
@@ -664,9 +742,49 @@ class BridgeConsoleWindow:
 
         tk.Frame(header_wrap, bg="#cbd5e1", height=1).pack(fill="x")
 
-        # Main Notebook
+        # 2. Bottom Footer Bar (packed side="bottom" BEFORE Notebook so it is permanently anchored)
+        footer_wrap = tk.Frame(self.root, bg="#ffffff")
+        footer_wrap.pack(side="bottom", fill="x")
+        self._ui_containers.append(footer_wrap)
+
+        tk.Frame(footer_wrap, bg="#cbd5e1", height=1).pack(fill="x")
+        footer = tk.Frame(footer_wrap, bg="#ffffff", padx=self._px(14), pady=self._px(5))
+        footer.pack(fill="x")
+        self._footer_bar = footer
+
+        self.footer_link_lbl = tk.Label(
+            footer,
+            text=self._t("footer_repo_link", url=i18n.PROJECT_GITHUB_URL),
+            bg="#ffffff",
+            fg="#2563eb",
+            font=("Microsoft YaHei UI", 8, "underline"),
+            cursor="hand2",
+        )
+        self.footer_link_lbl.pack(side="right")
+        self.footer_link_lbl.bind("<Button-1>", self._open_project_repo)
+        self.footer_link_lbl.bind("<Enter>", lambda _e: self.footer_link_lbl.configure(fg="#1d4ed8"))
+        self.footer_link_lbl.bind("<Leave>", lambda _e: self.footer_link_lbl.configure(fg="#2563eb"))
+
+        self.footer_author_lbl = tk.Label(
+            footer,
+            text=self._t(
+                "footer_author",
+                app=APP_DISPLAY_NAME,
+                ver=bridge.BRIDGE_VERSION,
+                author=i18n.AUTHOR_GITHUB_NAME,
+            ),
+            bg="#ffffff",
+            fg="#475569",
+            font=("Microsoft YaHei UI", 8),
+            cursor="hand2",
+        )
+        self.footer_author_lbl.pack(side="left")
+        self.footer_author_lbl.bind("<Button-1>", self._open_project_repo)
+
+        # 3. Main Notebook
         self.nb = ttk.Notebook(self.root)
-        self.nb.pack(fill="both", expand=True, padx=self._px(10), pady=(self._px(8), self._px(10)))
+        self.nb.pack(side="top", fill="both", expand=True, padx=self._px(10), pady=(self._px(8), self._px(8)))
+        self._ui_containers.append(self.nb)
 
         self.tab_monitor = ttk.Frame(self.nb, padding=self._px(10))
         self.tab_pending = ttk.Frame(self.nb, padding=self._px(10))
@@ -675,12 +793,12 @@ class BridgeConsoleWindow:
         self.tab_autoreview = ttk.Frame(self.nb, padding=self._px(10))
         self.tab_mcp = ttk.Frame(self.nb, padding=self._px(10))
 
-        self.nb.add(self.tab_monitor, text=" 监控与会话 ")
-        self.nb.add(self.tab_pending, text=" 待审命令 (0) ")
-        self.nb.add(self.tab_redline, text=" 命令红线 ")
-        self.nb.add(self.tab_whitelist, text=" 命令白名单 ")
-        self.nb.add(self.tab_autoreview, text=" 代我审核 (AI) ")
-        self.nb.add(self.tab_mcp, text=" MCP 服务 ")
+        self.nb.add(self.tab_monitor, text=self._t("tab_monitor"))
+        self.nb.add(self.tab_pending, text=self._t("tab_pending", n=0))
+        self.nb.add(self.tab_redline, text=self._t("tab_redline"))
+        self.nb.add(self.tab_whitelist, text=self._t("tab_whitelist"))
+        self.nb.add(self.tab_autoreview, text=self._t("tab_autoreview"))
+        self.nb.add(self.tab_mcp, text=self._t("tab_mcp_init"))
 
         self._build_tab_monitor()
         self._build_tab_pending()
@@ -691,18 +809,17 @@ class BridgeConsoleWindow:
 
     # ---- Tab 1: Monitor & Sessions ----
     def _build_tab_monitor(self) -> None:
-        sess_box = ttk.LabelFrame(self.tab_monitor, text="Gemini 会话与选定工作区 / ConPTY 终端状态")
+        sess_box = ttk.LabelFrame(self.tab_monitor, text=self._t("lf_sessions"))
         sess_box.pack(fill="x", pady=(0, self._px(8)))
 
         cols = ("session_id", "workspace", "shell_mode", "pid", "backend")
         self.sess_tree = self._create_scrolled_treeview(sess_box, cols, height=5, expand=False, pady=(0, 4))
-        self.sess_tree.heading("session_id", text="会话 ID")
-        self.sess_tree.heading("workspace", text="工作区路径 (来自 Gemini 选定目录)")
-        self.sess_tree.heading("shell_mode", text="终端状态")
-        self.sess_tree.heading("pid", text="PID")
-        self.sess_tree.heading("backend", text="终端后端")
+        self.sess_tree.heading("session_id", text=self._t("col_session_id"))
+        self.sess_tree.heading("workspace", text=self._t("col_workspace_from_gemini"))
+        self.sess_tree.heading("shell_mode", text=self._t("col_shell_mode"))
+        self.sess_tree.heading("pid", text=self._t("col_pid"))
+        self.sess_tree.heading("backend", text=self._t("col_backend"))
 
-        # Keep metadata columns non-stretching so c_* IDs and status labels NEVER truncate!
         self.sess_tree.column("session_id", width=self._px(190), minwidth=self._px(175), stretch=False)
         self.sess_tree.column("workspace", width=self._px(480), minwidth=self._px(260), stretch=True)
         self.sess_tree.column("shell_mode", width=self._px(145), minwidth=self._px(130), stretch=False, anchor="center")
@@ -710,8 +827,7 @@ class BridgeConsoleWindow:
         self.sess_tree.column("backend", width=self._px(98), minwidth=self._px(86), stretch=False, anchor="center")
         self.sess_tree.bind("<<TreeviewSelect>>", self._on_session_selected)
 
-        # Full workspace path preview bar for multi-folder sessions
-        self.sel_ws_var = tk.StringVar(value="点击上方任意会话行可查看完整绑定工作区路径")
+        self.sel_ws_var = tk.StringVar(value=self._t("ws_preview_hint"))
         ws_preview_lbl = tk.Label(
             sess_box,
             textvariable=self.sel_ws_var,
@@ -729,25 +845,25 @@ class BridgeConsoleWindow:
         s_btns = ttk.Frame(sess_box)
         s_btns.pack(fill="x")
         self._sess_btn_bar = s_btns
-        ttk.Button(s_btns, text="重新注入全部协议文件 (Seed)", command=self._reseed_all).pack(side="right")
-        ttk.Button(s_btns, text="中断选中会话命令 (Ctrl-C)", command=self._interrupt_selected_session).pack(
+        ttk.Button(s_btns, text=self._t("btn_reseed"), command=self._reseed_all).pack(side="right")
+        ttk.Button(s_btns, text=self._t("btn_interrupt"), command=self._interrupt_selected_session).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(s_btns, text="强制重置/重启选中终端", command=self._restart_selected_session).pack(
+        ttk.Button(s_btns, text=self._t("btn_restart_term"), command=self._restart_selected_session).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(s_btns, text="打开选中工作区文件夹", command=self._open_selected_workspace).pack(
+        ttk.Button(s_btns, text=self._t("btn_open_ws"), command=self._open_selected_workspace).pack(
             side="left", padx=(0, 6)
         )
 
-        log_box = ttk.LabelFrame(self.tab_monitor, text="实时运行与安全审计日志")
+        log_box = ttk.LabelFrame(self.tab_monitor, text=self._t("lf_logs"))
         log_box.pack(fill="both", expand=True)
 
         log_ctrl = ttk.Frame(log_box)
         log_ctrl.pack(fill="x", pady=(0, 4))
         self.autoscroll_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(log_ctrl, text="自动滚动到底部", variable=self.autoscroll_var).pack(side="left")
-        ttk.Button(log_ctrl, text="清空日志", command=self._clear_log).pack(side="right")
+        ttk.Checkbutton(log_ctrl, text=self._t("chk_autoscroll"), variable=self.autoscroll_var).pack(side="left")
+        ttk.Button(log_ctrl, text=self._t("btn_clear_log"), command=self._clear_log).pack(side="right")
 
         log_holder = tk.Frame(log_box, bg="#0f172a", highlightbackground="#cbd5e1", highlightthickness=1)
         log_holder.pack(fill="both", expand=True)
@@ -775,25 +891,22 @@ class BridgeConsoleWindow:
 
     # ---- Tab 2: Pending Approvals ----
     def _build_tab_pending(self) -> None:
-        intro = ttk.Label(
-            self.tab_pending,
-            text="当有命令需要人工确认时，系统会自动弹出右下角置顶审批卡片；你也可以在此处统一查看详情并批量裁决。",
-        )
+        intro = ttk.Label(self.tab_pending, text=self._t("pend_intro"))
         intro.pack(fill="x", anchor="w", pady=(0, 6))
         bind_auto_wrap(intro)
 
         cols = ("id", "session_id", "source", "risk", "workspace", "command")
         self.pend_tree = self._create_scrolled_treeview(self.tab_pending, cols, height=6, expand=False, pady=(0, 8))
-        self.pend_tree.heading("id", text="单号")
-        self.pend_tree.heading("session_id", text="会话 ID")
-        self.pend_tree.heading("source", text="通道")
-        self.pend_tree.heading("risk", text="风险")
-        self.pend_tree.heading("workspace", text="工作区路径")
-        self.pend_tree.heading("command", text="待审命令")
+        self.pend_tree.heading("id", text=self._t("col_ticket_id"))
+        self.pend_tree.heading("session_id", text=self._t("col_session_id"))
+        self.pend_tree.heading("source", text=self._t("col_source"))
+        self.pend_tree.heading("risk", text=self._t("col_risk"))
+        self.pend_tree.heading("workspace", text=self._t("col_workspace"))
+        self.pend_tree.heading("command", text=self._t("col_command"))
         self.pend_tree.column("id", width=self._px(110), minwidth=self._px(95), stretch=False)
         self.pend_tree.column("session_id", width=self._px(175), minwidth=self._px(160), stretch=False)
-        self.pend_tree.column("source", width=self._px(72), minwidth=self._px(64), stretch=False, anchor="center")
-        self.pend_tree.column("risk", width=self._px(72), minwidth=self._px(64), stretch=False, anchor="center")
+        self.pend_tree.column("source", width=self._px(76), minwidth=self._px(68), stretch=False, anchor="center")
+        self.pend_tree.column("risk", width=self._px(76), minwidth=self._px(68), stretch=False, anchor="center")
         self.pend_tree.column("workspace", width=self._px(250), minwidth=self._px(160), stretch=True)
         self.pend_tree.column("command", width=self._px(340), minwidth=self._px(220), stretch=True)
         self.pend_tree.bind("<<TreeviewSelect>>", self._on_pending_selected)
@@ -818,78 +931,76 @@ class BridgeConsoleWindow:
 
         p_btns = ttk.Frame(self.tab_pending)
         p_btns.pack(fill="x")
-        ttk.Button(p_btns, text="✕ 拒绝选中命令", command=lambda: self._resolve_selected_pending(False, "once")).pack(
-            side="right"
-        )
-        ttk.Button(p_btns, text="✓ 允许一次", command=lambda: self._resolve_selected_pending(True, "once")).pack(
-            side="left", padx=(0, 6)
-        )
-        ttk.Button(p_btns, text="本会话允许", command=lambda: self._resolve_selected_pending(True, "session")).pack(
-            side="left", padx=(0, 6)
-        )
         ttk.Button(
-            p_btns, text="加入前缀白名单", command=lambda: self._resolve_selected_pending(True, "always_prefix")
+            p_btns, text=self._t("btn_deny_selected"), command=lambda: self._resolve_selected_pending(False, "once")
+        ).pack(side="right")
+        ttk.Button(
+            p_btns, text=self._t("btn_allow_once"), command=lambda: self._resolve_selected_pending(True, "once")
         ).pack(side="left", padx=(0, 6))
-        ttk.Button(p_btns, text="唤起置顶审批弹窗", command=lambda: self.popup.show_or_refresh()).pack(
+        ttk.Button(
+            p_btns, text=self._t("btn_allow_session"), command=lambda: self._resolve_selected_pending(True, "session")
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            p_btns,
+            text=self._t("btn_add_prefix_wl"),
+            command=lambda: self._resolve_selected_pending(True, "always_prefix"),
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(p_btns, text=self._t("btn_show_popup"), command=lambda: self.popup.show_or_refresh()).pack(
             side="left", padx=(12, 6)
         )
 
     # ---- Tab 3: Command Redlines & Sandbox Tester ----
     def _build_tab_redline(self) -> None:
-        rl_intro = ttk.Label(
-            self.tab_redline,
-            text="🛑 命令红线拥有最高拦截优先级：自动穿透 cmd /c、powershell -c/-EncodedCommand 与 ^ 转义，命中后在任何策略（含 allow_all 与代我审核）下均直接硬拦截。",
-        )
+        rl_intro = ttk.Label(self.tab_redline, text=self._t("rl_intro"))
         rl_intro.pack(fill="x", anchor="w", pady=(0, 6))
         bind_auto_wrap(rl_intro)
 
         cols = ("status", "type", "name", "pattern")
         self.rl_tree = self._create_scrolled_treeview(self.tab_redline, cols, height=6, expand=True, pady=(0, 6))
-        self.rl_tree.heading("status", text="状态")
-        self.rl_tree.heading("type", text="类型")
-        self.rl_tree.heading("name", text="红线名称")
-        self.rl_tree.heading("pattern", text="匹配规则")
-        self.rl_tree.column("status", width=self._px(85), minwidth=self._px(75), stretch=False, anchor="center")
+        self.rl_tree.heading("status", text=self._t("col_status"))
+        self.rl_tree.heading("type", text=self._t("col_type"))
+        self.rl_tree.heading("name", text=self._t("col_rl_name"))
+        self.rl_tree.heading("pattern", text=self._t("col_pattern"))
+        self.rl_tree.column("status", width=self._px(90), minwidth=self._px(78), stretch=False, anchor="center")
         self.rl_tree.column("type", width=self._px(120), minwidth=self._px(105), stretch=False, anchor="center")
         self.rl_tree.column("name", width=self._px(310), minwidth=self._px(200), stretch=True)
         self.rl_tree.column("pattern", width=self._px(450), minwidth=self._px(260), stretch=True)
 
         rl_act = ttk.Frame(self.tab_redline)
         rl_act.pack(fill="x", pady=(0, 8))
-        ttk.Button(rl_act, text="启用 / 禁用选中红线", command=self._toggle_selected_redline).pack(
+        ttk.Button(rl_act, text=self._t("btn_toggle_rl"), command=self._toggle_selected_redline).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(rl_act, text="删除自定义红线", command=self._delete_selected_redline).pack(side="left")
+        ttk.Button(rl_act, text=self._t("btn_del_rl"), command=self._delete_selected_redline).pack(side="left")
 
-        add_box = ttk.LabelFrame(self.tab_redline, text="新增自定义命令红线")
+        add_box = ttk.LabelFrame(self.tab_redline, text=self._t("lf_add_rl"))
         add_box.pack(fill="x", pady=(0, 8))
-        ttk.Button(add_box, text="添加红线", command=self._add_redline).pack(side="right")
-        ttk.Label(add_box, text="名称:").pack(side="left")
+        ttk.Button(add_box, text=self._t("btn_add_rl"), command=self._add_redline).pack(side="right")
+        ttk.Label(add_box, text=self._t("lbl_name")).pack(side="left")
         self.rl_name_var = tk.StringVar()
         ttk.Entry(add_box, textvariable=self.rl_name_var, width=18).pack(side="left", padx=(4, 10))
 
-        ttk.Label(add_box, text="匹配方式:").pack(side="left")
+        ttk.Label(add_box, text=self._t("lbl_match_kind")).pack(side="left")
         self.rl_kind_var = tk.StringVar(value="prefix")
         ttk.Combobox(
             add_box, textvariable=self.rl_kind_var, values=["prefix", "substring", "regex"], state="readonly", width=11
         ).pack(side="left", padx=(4, 10))
 
-        ttk.Label(add_box, text="规则内容:").pack(side="left")
+        ttk.Label(add_box, text=self._t("lbl_rule_pat")).pack(side="left")
         self.rl_pat_var = tk.StringVar()
         ttk.Entry(add_box, textvariable=self.rl_pat_var, width=32).pack(side="left", padx=(4, 10), fill="x", expand=True)
 
-        # Interactive Command Sandbox Tester
-        test_box = ttk.LabelFrame(self.tab_redline, text="规则沙盘测试器（输入任意命令测试拆壳、红线与白名单裁决）")
+        test_box = ttk.LabelFrame(self.tab_redline, text=self._t("lf_sandbox"))
         test_box.pack(fill="x")
         t_row = ttk.Frame(test_box)
         t_row.pack(fill="x", pady=(0, 4))
-        ttk.Button(t_row, text="立即测试裁决", command=self._run_sandbox_test).pack(side="right")
+        ttk.Button(t_row, text=self._t("btn_run_sandbox"), command=self._run_sandbox_test).pack(side="right")
         self.sandbox_cmd_var = tk.StringVar(value='cmd /c "echo ok & f^o^r^m^a^t D:"')
         ttk.Entry(t_row, textvariable=self.sandbox_cmd_var, font=("Consolas", 9)).pack(
             side="left", fill="x", expand=True, padx=(0, 8)
         )
 
-        self.sandbox_res_var = tk.StringVar(value="点击「立即测试裁决」查看结果")
+        self.sandbox_res_var = tk.StringVar(value=self._t("sandbox_init"))
         sandbox_lbl = tk.Label(
             test_box,
             textvariable=self.sandbox_res_var,
@@ -906,78 +1017,75 @@ class BridgeConsoleWindow:
 
     # ---- Tab 4: Command Whitelist & Session Grants ----
     def _build_tab_whitelist(self) -> None:
-        wl_intro = ttk.Label(
-            self.tab_whitelist,
-            text="✅ 命令白名单采用分段级安全校验：复合命令 (a & b) 必须每一段均命中前缀白名单且不含重定向/命令替换才自动放行，杜绝 `dir & 恶意命令` 绕过。",
-        )
+        wl_intro = ttk.Label(self.tab_whitelist, text=self._t("wl_intro"))
         wl_intro.pack(fill="x", anchor="w", pady=(0, 6))
         bind_auto_wrap(wl_intro)
 
-        wl_box = ttk.LabelFrame(self.tab_whitelist, text="永久白名单规则 (持久化于 config.json)")
+        wl_box = ttk.LabelFrame(self.tab_whitelist, text=self._t("lf_wl"))
         wl_box.pack(fill="both", expand=True, pady=(0, 8))
 
         cols = ("status", "kind", "pattern", "note")
         self.wl_tree = self._create_scrolled_treeview(wl_box, cols, height=6, expand=True, pady=(0, 6))
-        self.wl_tree.heading("status", text="状态")
-        self.wl_tree.heading("kind", text="匹配类型")
-        self.wl_tree.heading("pattern", text="命令前缀 / 精确命令 / 正则")
-        self.wl_tree.heading("note", text="备注")
-        self.wl_tree.column("status", width=self._px(85), minwidth=self._px(75), stretch=False, anchor="center")
+        self.wl_tree.heading("status", text=self._t("col_status"))
+        self.wl_tree.heading("kind", text=self._t("col_match_type"))
+        self.wl_tree.heading("pattern", text=self._t("col_wl_pattern"))
+        self.wl_tree.heading("note", text=self._t("col_note"))
+        self.wl_tree.column("status", width=self._px(90), minwidth=self._px(78), stretch=False, anchor="center")
         self.wl_tree.column("kind", width=self._px(105), minwidth=self._px(90), stretch=False, anchor="center")
         self.wl_tree.column("pattern", width=self._px(470), minwidth=self._px(260), stretch=True)
         self.wl_tree.column("note", width=self._px(250), minwidth=self._px(150), stretch=True)
 
         wl_act = ttk.Frame(wl_box)
         wl_act.pack(fill="x", pady=(0, 6))
-        ttk.Button(wl_act, text="一键导入常用只读安全白名单", command=self._import_readonly_presets).pack(
+        ttk.Button(wl_act, text=self._t("btn_import_presets"), command=self._import_readonly_presets).pack(
             side="right"
         )
-        ttk.Button(wl_act, text="启用 / 禁用选中规则", command=self._toggle_selected_whitelist).pack(
+        ttk.Button(wl_act, text=self._t("btn_toggle_wl"), command=self._toggle_selected_whitelist).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(wl_act, text="删除选中规则", command=self._delete_selected_whitelist).pack(
+        ttk.Button(wl_act, text=self._t("btn_del_wl"), command=self._delete_selected_whitelist).pack(
             side="left", padx=(0, 6)
         )
 
         wl_add = ttk.Frame(wl_box)
         wl_add.pack(fill="x")
-        ttk.Button(wl_add, text="添加白名单", command=self._add_whitelist).pack(side="right")
-        ttk.Label(wl_add, text="类型:").pack(side="left")
+        ttk.Button(wl_add, text=self._t("btn_add_wl"), command=self._add_whitelist).pack(side="right")
+        ttk.Label(wl_add, text=self._t("lbl_type_short")).pack(side="left")
         self.wl_kind_var = tk.StringVar(value="prefix")
         ttk.Combobox(
             wl_add, textvariable=self.wl_kind_var, values=["prefix", "exact", "regex"], state="readonly", width=10
         ).pack(side="left", padx=(4, 10))
 
-        ttk.Label(wl_add, text="匹配内容:").pack(side="left")
+        ttk.Label(wl_add, text=self._t("lbl_match_content")).pack(side="left")
         self.wl_pat_var = tk.StringVar()
         ttk.Entry(wl_add, textvariable=self.wl_pat_var, width=32).pack(side="left", padx=(4, 10), fill="x", expand=True)
 
-        ttk.Label(wl_add, text="备注:").pack(side="left")
+        ttk.Label(wl_add, text=self._t("lbl_note")).pack(side="left")
         self.wl_note_var = tk.StringVar()
         ttk.Entry(wl_add, textvariable=self.wl_note_var, width=18).pack(side="left", padx=(4, 10))
 
-        sg_box = ttk.LabelFrame(self.tab_whitelist, text="本会话临时放行授权 (守护进程重启后自动失效)")
+        sg_box = ttk.LabelFrame(self.tab_whitelist, text=self._t("lf_session_grants"))
         sg_box.pack(fill="x")
-        ttk.Button(sg_box, text="清空本会话临时授权", command=lambda: self.engine.clear_session_grants()).pack(
+        ttk.Button(sg_box, text=self._t("btn_clear_grants"), command=lambda: self.engine.clear_session_grants()).pack(
             side="right"
         )
         self.sg_list = tk.Listbox(sg_box, height=3, font=("Consolas", 9))
         self.sg_list.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
-    # ---- Tab 5: AI Auto-Review ("代我审核") ----
+    # ---- Tab 5: AI Auto-Review ----
     def _build_tab_autoreview(self) -> None:
-        cfg_box = ttk.LabelFrame(self.tab_autoreview, text="「代我审核」(AI Guardian Reviewer) 设置")
+        cfg_box = ttk.LabelFrame(self.tab_autoreview, text=self._t("lf_ar_cfg"))
         cfg_box.pack(fill="x", pady=(0, 8))
 
         r1 = ttk.Frame(cfg_box)
         r1.pack(fill="x", pady=(0, 6))
-        ttk.Label(r1, text="审核模式:").pack(side="left")
-        self.ar_mode_var = tk.StringVar(value=AUTO_REVIEW_LABELS.get(self.reviewer.mode, AUTO_REVIEW_LABELS["off"]))
+        ttk.Label(r1, text=self._t("lbl_ar_mode")).pack(side="left")
+        self.ar_mode_var = tk.StringVar(value=self._ar_labels.get(self.reviewer.mode, self._ar_labels["off"]))
         ttk.Combobox(
-            r1, textvariable=self.ar_mode_var, values=list(AUTO_REVIEW_LABELS.values()), state="readonly", width=28
+            r1, textvariable=self.ar_mode_var, values=list(self._ar_labels.values()), state="readonly", width=28
         ).pack(side="left", padx=(6, 16))
 
-        ttk.Label(r1, text="接口协议:").pack(side="left")
+        ttk.Label(r1, text=self._t("lbl_ar_proto")).pack(side="left")
         self.ar_prov_var = tk.StringVar(value=self.reviewer.provider)
         prov_cb = ttk.Combobox(
             r1, textvariable=self.ar_prov_var, values=["openai", "anthropic", "gemini"], state="readonly", width=12
@@ -985,7 +1093,7 @@ class BridgeConsoleWindow:
         prov_cb.pack(side="left", padx=(6, 16))
         prov_cb.bind("<<ComboboxSelected>>", self._on_provider_changed)
 
-        ttk.Label(r1, text="超时(秒):").pack(side="left")
+        ttk.Label(r1, text=self._t("lbl_ar_timeout")).pack(side="left")
         self.ar_timeout_var = tk.StringVar(value=str(int(self.reviewer.timeout_s)))
         ttk.Entry(r1, textvariable=self.ar_timeout_var, width=6).pack(side="left", padx=(6, 0))
 
@@ -994,7 +1102,7 @@ class BridgeConsoleWindow:
         self.show_key_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             r2,
-            text="显示",
+            text=self._t("chk_show"),
             variable=self.show_key_var,
             command=lambda: self.ar_key_entry.configure(show="" if self.show_key_var.get() else "*"),
         ).pack(side="right")
@@ -1009,62 +1117,68 @@ class BridgeConsoleWindow:
 
         r3 = ttk.Frame(cfg_box)
         r3.pack(fill="x", pady=(0, 6))
-        ttk.Label(r3, text="审核模型:").pack(side="left")
+        ttk.Label(r3, text=self._t("lbl_ar_model")).pack(side="left")
         self.ar_model_var = tk.StringVar(value=self.reviewer.model)
         self.ar_model_cb = ttk.Combobox(r3, textvariable=self.ar_model_var, width=30)
         self.ar_model_cb.pack(side="left", padx=(6, 8))
-        ttk.Button(r3, text="拉取模型列表", command=self._fetch_models_async).pack(side="left", padx=(0, 6))
-        ttk.Button(r3, text="测试代审连接", command=self._test_autoreview_async).pack(side="left", padx=(0, 12))
-        self.ar_status_var = tk.StringVar(value="安全护栏已开启：高危命令与异常一律自动降级转交人工弹窗")
+        ttk.Button(r3, text=self._t("btn_fetch_models"), command=self._fetch_models_async).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(r3, text=self._t("btn_test_ar"), command=self._test_autoreview_async).pack(
+            side="left", padx=(0, 12)
+        )
+        self.ar_status_var = tk.StringVar(value=self._t("ar_guard_hint"))
         ttk.Label(r3, textvariable=self.ar_status_var, foreground="#2563eb").pack(side="left", fill="x", expand=True)
 
         r4 = ttk.Frame(cfg_box)
         r4.pack(fill="x")
-        ttk.Button(r4, text="💾 保存代我审核设置", command=self._save_autoreview_settings).pack(side="right")
-        ttk.Label(r4, text="自定义偏好:").pack(side="left", anchor="n", pady=2)
+        ttk.Button(r4, text=self._t("btn_save_ar"), command=self._save_autoreview_settings).pack(side="right")
+        ttk.Label(r4, text=self._t("lbl_custom_pref")).pack(side="left", anchor="n", pady=2)
         self.ar_custom_txt = tk.Text(r4, height=2, font=("Microsoft YaHei UI", 9), wrap="word")
         self.ar_custom_txt.insert("1.0", self.reviewer.custom_policy)
         self.ar_custom_txt.pack(side="left", fill="x", expand=True, padx=(6, 10))
 
-        hist_box = ttk.LabelFrame(self.tab_autoreview, text="AI 代我审核流水记录")
+        hist_box = ttk.LabelFrame(self.tab_autoreview, text=self._t("lf_ar_hist"))
         hist_box.pack(fill="both", expand=True)
 
         h_cols = ("time", "verdict", "risk", "model", "ms", "reason", "command")
         self.ar_tree = self._create_scrolled_treeview(hist_box, h_cols, height=5, expand=True, pady=(0, 4))
-        self.ar_tree.heading("time", text="时间")
-        self.ar_tree.heading("verdict", text="AI 裁决")
-        self.ar_tree.heading("risk", text="风险")
-        self.ar_tree.heading("model", text="模型")
-        self.ar_tree.heading("ms", text="耗时")
-        self.ar_tree.heading("reason", text="审核理由")
-        self.ar_tree.heading("command", text="命令摘要")
+        self.ar_tree.heading("time", text=self._t("col_time"))
+        self.ar_tree.heading("verdict", text=self._t("col_verdict"))
+        self.ar_tree.heading("risk", text=self._t("col_risk"))
+        self.ar_tree.heading("model", text=self._t("col_model"))
+        self.ar_tree.heading("ms", text=self._t("col_ms"))
+        self.ar_tree.heading("reason", text=self._t("col_reason"))
+        self.ar_tree.heading("command", text=self._t("col_cmd_sum"))
         self.ar_tree.column("time", width=self._px(76), minwidth=self._px(68), stretch=False, anchor="center")
-        self.ar_tree.column("verdict", width=self._px(100), minwidth=self._px(90), stretch=False, anchor="center")
+        self.ar_tree.column("verdict", width=self._px(110), minwidth=self._px(95), stretch=False, anchor="center")
         self.ar_tree.column("risk", width=self._px(68), minwidth=self._px(60), stretch=False, anchor="center")
         self.ar_tree.column("model", width=self._px(130), minwidth=self._px(100), stretch=True)
         self.ar_tree.column("ms", width=self._px(74), minwidth=self._px(64), stretch=False, anchor="center")
         self.ar_tree.column("reason", width=self._px(260), minwidth=self._px(170), stretch=True)
         self.ar_tree.column("command", width=self._px(270), minwidth=self._px(180), stretch=True)
 
-        ttk.Button(hist_box, text="清空代审记录", command=lambda: self.reviewer.clear_history()).pack(anchor="e")
+        ttk.Button(hist_box, text=self._t("btn_clear_ar"), command=lambda: self.reviewer.clear_history()).pack(
+            anchor="e"
+        )
 
     # ---- Actions & Event Handlers ----
 
     def _on_policy_selected(self, _ev=None) -> None:
-        pol = LABEL_TO_POLICY.get(self.policy_var.get(), "ask")
+        pol = self._label_to_policy.get(self.policy_var.get(), "ask")
         self.engine.set_policy(pol)
-        self.enqueue_log(f"[ui] 审批策略已切换为: {pol}")
+        self.enqueue_log(self._t("log_pol_changed", pol=pol))
 
     def _on_top_autoreview_selected(self, _ev=None) -> None:
-        mode = LABEL_TO_AUTO_REVIEW.get(self.ar_top_var.get(), "off")
-        self.ar_mode_var.set(AUTO_REVIEW_LABELS[mode])
+        mode = self._label_to_ar.get(self.ar_top_var.get(), "off")
+        self.ar_mode_var.set(self._ar_labels[mode])
         self.reviewer.update_settings(mode=mode)
         self.engine.save_to_config()
-        self.enqueue_log(f"[ui] 代我审核模式已切换为: {mode}")
+        self.enqueue_log(self._t("log_ar_changed", mode=mode))
 
     def _toggle_pause(self) -> None:
         paused = self.daemon.toggle_pause()
-        self.pause_btn.configure(text="▶ 恢复监听" if paused else "⏸ 暂停监听")
+        self.pause_btn.configure(text=self._t("btn_resume") if paused else self._t("btn_pause"))
         self.mark_dirty()
 
     def _selected_workspace(self) -> Optional[Path]:
@@ -1080,38 +1194,38 @@ class BridgeConsoleWindow:
         sess_id, _ = workspace_resolver.extract_session_info(ws)
         disp_ws = self.engine.ws_resolver.format_display_workspace(ws)
         if disp_ws:
-            self.sel_ws_var.set(f"会话 [{sess_id}] 选定工作区: {disp_ws}")
+            self.sel_ws_var.set(self._t("ws_preview_bound", sid=sess_id, ws=disp_ws))
         else:
-            self.sel_ws_var.set(f"会话 [{sess_id}] 当前未在 Gemini 桌面端选定工作区目录")
+            self.sel_ws_var.set(self._t("ws_preview_unbound", sid=sess_id))
 
     def _interrupt_selected_session(self) -> None:
         ws = self._selected_workspace()
         if not ws:
-            messagebox.showinfo("提示", "请先在列表中选中一个会话")
+            messagebox.showinfo(self._t("dlg_info"), self._t("dlg_pick_session"))
             return
         sess_id, _ = workspace_resolver.extract_session_info(ws)
         ok = self.daemon.shell_mgr.interrupt_workspace(ws)
-        self.enqueue_log(f"[ui] {'已向会话发送中断信号' if ok else '该会话当前没有正在运行的命令'}: {sess_id}")
+        self.enqueue_log(self._t("log_int_sent" if ok else "log_int_idle", sid=sess_id))
 
     def _restart_selected_session(self) -> None:
         ws = self._selected_workspace()
         if not ws:
-            messagebox.showinfo("提示", "请先在列表中选中一个会话")
+            messagebox.showinfo(self._t("dlg_info"), self._t("dlg_pick_session"))
             return
         sess_id, _ = workspace_resolver.extract_session_info(ws)
         self.daemon.shell_mgr.restart_workspace(ws)
-        self.enqueue_log(f"[ui] 已重置终端会话: {sess_id}")
+        self.enqueue_log(self._t("log_term_reset", sid=sess_id))
         self.mark_dirty()
 
     def _open_selected_workspace(self) -> None:
         ws = self._selected_workspace()
         if not ws:
-            messagebox.showinfo("提示", "请先在列表中选中一个会话")
+            messagebox.showinfo(self._t("dlg_info"), self._t("dlg_pick_session"))
             return
         sess_id, _ = workspace_resolver.extract_session_info(ws)
         folders = self.engine.ws_resolver.get_configured_folders(ws)
         if not folders:
-            messagebox.showinfo("未配置工作区", f"会话 [{sess_id}] 当前未在 Gemini 中选定工作区目录。")
+            messagebox.showinfo(self._t("dlg_no_ws_title"), self._t("dlg_no_ws_body", sid=sess_id))
             return
         if hasattr(os, "startfile"):
             for folder in folders:
@@ -1121,7 +1235,7 @@ class BridgeConsoleWindow:
 
     def _reseed_all(self) -> None:
         count = self.daemon.seed_all(force=True)
-        self.enqueue_log(f"[ui] 已重新写入 {count} 个会话的 .mcp 与 .shell 协议文件")
+        self.enqueue_log(self._t("log_reseeded", n=count))
 
     def _clear_log(self) -> None:
         self.log_text.configure(state="normal")
@@ -1135,18 +1249,22 @@ class BridgeConsoleWindow:
         tid = sel[0]
         for t in self.engine.get_pending_tickets():
             if t.ticket_id == tid:
+                hr_str = self._t("yes") if t.high_risk else self._t("no")
                 lines = [
-                    f"单号: {t.ticket_id} | 会话 ID: {t.session_id} | 来源: {t.source} | 高危标记: {'是' if t.high_risk else '否'}",
-                    f"工作区路径: {t.display_workspace or '(未选定工作区)'}",
+                    self._t("pend_det_hdr", tid=t.ticket_id, sid=t.session_id, src=t.source, hr=hr_str),
+                    self._t("pend_det_ws", ws=t.display_workspace or self._t("ws_none")),
                 ]
                 if t.display_workspace:
-                    lines.append(f"执行目录: {t.cwd}")
+                    lines.append(self._t("pend_det_cwd", cwd=t.cwd))
                 if t.risk_reasons:
-                    lines.append(f"静态风险提示: {'；'.join(t.risk_reasons)}")
+                    sep = "; " if self.lang == "en" else "；"
+                    loc_r = [i18n.localize_engine_text(r, self.lang) for r in t.risk_reasons]
+                    lines.append(self._t("pend_det_risk", reasons=sep.join(loc_r)))
                 if t.escalation_note:
                     lines.append(t.escalation_note)
-                lines.append(f"白名单建议: {t.proposal.get('reason', '')}")
-                lines.append(f"\n命令原文:\n{t.redacted_command}")
+                prop_r = i18n.localize_engine_text(str(t.proposal.get("reason", "")), self.lang)
+                lines.append(self._t("pend_det_prop", prop=prop_r))
+                lines.append(f"\n{self._t('pend_det_cmd')}\n{t.redacted_command}")
                 self.pend_detail.configure(state="normal")
                 self.pend_detail.delete("1.0", "end")
                 self.pend_detail.insert("1.0", "\n".join(lines))
@@ -1171,7 +1289,7 @@ class BridgeConsoleWindow:
         for rid in self.rl_tree.selection():
             ok, msg = self.engine.remove_custom_redline(rid)
             if not ok:
-                messagebox.showwarning("无法删除", msg)
+                messagebox.showwarning(self._t("dlg_cannot_del"), msg)
 
     def _add_redline(self) -> None:
         ok, msg = self.engine.add_custom_redline(
@@ -1180,7 +1298,7 @@ class BridgeConsoleWindow:
             name=self.rl_name_var.get(),
         )
         if not ok:
-            messagebox.showwarning("添加失败", msg)
+            messagebox.showwarning(self._t("dlg_add_fail"), msg)
             return
         self.rl_name_var.set("")
         self.rl_pat_var.set("")
@@ -1192,10 +1310,22 @@ class BridgeConsoleWindow:
             return
         an = policy_engine.analyze_command(cmd)
         v = self.engine.evaluate_static(cmd)
-        segs_str = " | ".join(f"[{s.norm_head}] {s.raw}" for s in an.segments) or "(空)"
-        icon = "✅ 静态放行" if v.approved else ("🛑 红线硬拦截" if v.stage == "redline" else "🔶 拦截/需审核")
+        segs_str = " | ".join(f"[{s.norm_head}] {s.raw}" for s in an.segments) or self._t("sb_empty")
+        icon = (
+            self._t("sb_pass")
+            if v.approved
+            else (self._t("sb_redline") if v.stage == "redline" else self._t("sb_review"))
+        )
         self.sandbox_res_var.set(
-            f"{icon} · 阶段={v.stage} · 风险={v.risk_level} · 原因: {v.reason}\n拆壳分段 ({len(an.segments)} 段): {segs_str}"
+            self._t(
+                "sb_result_fmt",
+                icon=icon,
+                stage=v.stage,
+                risk=v.risk_level,
+                reason=v.reason,
+                cnt=len(an.segments),
+                segs=segs_str,
+            )
         )
 
     def _toggle_selected_whitelist(self) -> None:
@@ -1213,7 +1343,7 @@ class BridgeConsoleWindow:
             note=self.wl_note_var.get(),
         )
         if not ok:
-            messagebox.showwarning("白名单安全校验未通过", msg)
+            messagebox.showwarning(self._t("dlg_wl_fail"), msg)
             return
         self.wl_pat_var.set("")
         self.wl_note_var.set("")
@@ -1221,11 +1351,11 @@ class BridgeConsoleWindow:
 
     def _import_readonly_presets(self) -> None:
         added = 0
-        for kind, pat, note in SAFE_READONLY_PRESETS:
-            ok, _ = self.engine.add_whitelist_rule(kind, pat, note=note)
+        for kind, pat, note_key in SAFE_READONLY_PRESET_KEYS:
+            ok, _ = self.engine.add_whitelist_rule(kind, pat, note=self._t(note_key))
             if ok:
                 added += 1
-        self.enqueue_log(f"[ui] 已导入/确认 {added} 条常用只读安全白名单")
+        self.enqueue_log(self._t("log_presets_added", n=added))
 
     def _on_provider_changed(self, _ev=None) -> None:
         prov = self.ar_prov_var.get()
@@ -1234,7 +1364,7 @@ class BridgeConsoleWindow:
             self.ar_url_var.set(PROVIDER_DEFAULTS.get(prov, ""))
 
     def _apply_ar_form_to_reviewer(self) -> None:
-        mode = LABEL_TO_AUTO_REVIEW.get(self.ar_mode_var.get(), "off")
+        mode = self._label_to_ar.get(self.ar_mode_var.get(), "off")
         try:
             t_s = float(self.ar_timeout_var.get().strip() or "15")
         except ValueError:
@@ -1249,17 +1379,17 @@ class BridgeConsoleWindow:
             timeout_s=t_s,
             custom_policy=custom,
         )
-        self.ar_top_var.set(AUTO_REVIEW_LABELS[mode])
+        self.ar_top_var.set(self._ar_labels[mode])
         self.engine.save_to_config()
 
     def _save_autoreview_settings(self) -> None:
         self._apply_ar_form_to_reviewer()
-        self.ar_status_var.set("✓ 代我审核配置已保存并立即生效")
-        self.enqueue_log(f"[ui] 已保存代我审核配置 (mode={self.reviewer.mode}, model={self.reviewer.model})")
+        self.ar_status_var.set(self._t("ar_saved"))
+        self.enqueue_log(self._t("log_ar_saved", mode=self.reviewer.mode, model=self.reviewer.model))
 
     def _fetch_models_async(self) -> None:
         self._apply_ar_form_to_reviewer()
-        self.ar_status_var.set("正在拉取远端模型列表...")
+        self.ar_status_var.set(self._t("ar_fetching"))
 
         def _worker() -> None:
             try:
@@ -1272,16 +1402,16 @@ class BridgeConsoleWindow:
 
     def _on_models_fetched(self, ok: bool, models: List[str], err: str) -> None:
         if not ok:
-            self.ar_status_var.set(f"拉取失败: {err[:80]}")
+            self.ar_status_var.set(self._t("ar_fetch_fail", err=err[:80]))
             return
         self.ar_model_cb["values"] = models
         if models and not self.ar_model_var.get().strip():
             self.ar_model_var.set(models[0])
-        self.ar_status_var.set(f"✓ 成功获取 {len(models)} 个可用模型")
+        self.ar_status_var.set(self._t("ar_fetch_ok", n=len(models)))
 
     def _test_autoreview_async(self) -> None:
         self._apply_ar_form_to_reviewer()
-        self.ar_status_var.set("正在发送测试审核请求 (git status)...")
+        self.ar_status_var.set(self._t("ar_testing"))
 
         def _worker() -> None:
             ok, msg = self.reviewer.test_connection()
@@ -1295,52 +1425,55 @@ class BridgeConsoleWindow:
         top_bar = ttk.Frame(self.tab_mcp)
         top_bar.pack(fill="x", pady=(0, 6))
         self._mcp_top_bar = top_bar
-        ttk.Button(top_bar, text="🗑 删除选中服务", command=self._mcp_delete_selected).pack(side="right")
-        ttk.Button(top_bar, text="➕ 新建服务", command=self._mcp_new_form).pack(side="left", padx=(0, 6))
-        ttk.Button(top_bar, text="启用 / 禁用", command=self._mcp_toggle_selected).pack(side="left", padx=(0, 6))
-        ttk.Button(top_bar, text="⚡ 测试连接 & 刷新工具", command=self._mcp_probe_selected_async).pack(
+        ttk.Button(top_bar, text=self._t("btn_mcp_del"), command=self._mcp_delete_selected).pack(side="right")
+        ttk.Button(top_bar, text=self._t("btn_mcp_new"), command=self._mcp_new_form).pack(side="left", padx=(0, 6))
+        ttk.Button(top_bar, text=self._t("btn_mcp_toggle"), command=self._mcp_toggle_selected).pack(
             side="left", padx=(0, 6)
         )
-        ttk.Button(top_bar, text="🔄 全部探活", command=self._mcp_probe_all_async).pack(side="left", padx=(0, 12))
-        ttk.Button(top_bar, text="📋 粘贴 JSON 导入", command=self._mcp_open_json_import_modal).pack(
+        ttk.Button(top_bar, text=self._t("btn_mcp_probe"), command=self._mcp_probe_selected_async).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(top_bar, text=self._t("btn_mcp_probe_all"), command=self._mcp_probe_all_async).pack(
+            side="left", padx=(0, 12)
+        )
+        ttk.Button(top_bar, text=self._t("btn_mcp_json"), command=self._mcp_open_json_import_modal).pack(
             side="left", padx=(0, 6)
         )
 
         cols = ("status", "id", "transport", "approval", "conn_mode", "probe")
         self.mcp_tree = self._create_scrolled_treeview(self.tab_mcp, cols, height=5, expand=False, pady=(0, 8))
-        self.mcp_tree.heading("status", text="状态")
-        self.mcp_tree.heading("id", text="服务 ID")
-        self.mcp_tree.heading("transport", text="协议")
-        self.mcp_tree.heading("approval", text="安全审批")
-        self.mcp_tree.heading("conn_mode", text="连接模式")
-        self.mcp_tree.heading("probe", text="探活状态 & 可用工具")
-        self.mcp_tree.column("status", width=self._px(82), minwidth=self._px(74), stretch=False, anchor="center")
+        self.mcp_tree.heading("status", text=self._t("col_status"))
+        self.mcp_tree.heading("id", text=self._t("col_mcp_id"))
+        self.mcp_tree.heading("transport", text=self._t("col_mcp_proto"))
+        self.mcp_tree.heading("approval", text=self._t("col_mcp_appr"))
+        self.mcp_tree.heading("conn_mode", text=self._t("col_mcp_conn"))
+        self.mcp_tree.heading("probe", text=self._t("col_mcp_probe"))
+        self.mcp_tree.column("status", width=self._px(88), minwidth=self._px(78), stretch=False, anchor="center")
         self.mcp_tree.column("id", width=self._px(165), minwidth=self._px(130), stretch=False)
-        self.mcp_tree.column("transport", width=self._px(78), minwidth=self._px(68), stretch=False, anchor="center")
+        self.mcp_tree.column("transport", width=self._px(82), minwidth=self._px(72), stretch=False, anchor="center")
         self.mcp_tree.column("approval", width=self._px(135), minwidth=self._px(115), stretch=False, anchor="center")
-        self.mcp_tree.column("conn_mode", width=self._px(130), minwidth=self._px(115), stretch=False, anchor="center")
-        self.mcp_tree.column("probe", width=self._px(420), minwidth=self._px(240), stretch=True)
+        self.mcp_tree.column("conn_mode", width=self._px(135), minwidth=self._px(115), stretch=False, anchor="center")
+        self.mcp_tree.column("probe", width=self._px(410), minwidth=self._px(240), stretch=True)
         self.mcp_tree.bind("<<TreeviewSelect>>", self._on_mcp_tree_select)
 
         split = ttk.PanedWindow(self.tab_mcp, orient="horizontal")
         split.pack(fill="both", expand=True)
 
-        form_box = ttk.LabelFrame(split, text="MCP 服务配置 (保存即热生效并自动同步 manifest.json)")
-        insp_box = ttk.LabelFrame(split, text="工具预览与在线试运行沙盘 (Tool Inspector)")
+        form_box = ttk.LabelFrame(split, text=self._t("lf_mcp_form"))
+        insp_box = ttk.LabelFrame(split, text=self._t("lf_mcp_insp"))
         split.add(form_box, weight=3)
         split.add(insp_box, weight=2)
 
-        # Left form
         f1 = ttk.Frame(form_box)
         f1.pack(fill="x", pady=(0, 5))
-        ttk.Label(f1, text="服务 ID:").pack(side="left")
+        ttk.Label(f1, text=self._t("lbl_mcp_id")).pack(side="left")
         self.mcp_id_var = tk.StringVar()
         ttk.Entry(f1, textvariable=self.mcp_id_var, width=18).pack(side="left", padx=(4, 10))
 
         self.mcp_enabled_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f1, text="启用", variable=self.mcp_enabled_var).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(f1, text=self._t("chk_enabled"), variable=self.mcp_enabled_var).pack(side="left", padx=(0, 10))
 
-        ttk.Label(f1, text="协议:").pack(side="left")
+        ttk.Label(f1, text=self._t("lbl_proto")).pack(side="left")
         self.mcp_trans_var = tk.StringVar(value="stdio")
         trans_cb = ttk.Combobox(
             f1, textvariable=self.mcp_trans_var, values=["stdio", "http"], state="readonly", width=8
@@ -1348,32 +1481,31 @@ class BridgeConsoleWindow:
         trans_cb.pack(side="left", padx=(4, 10))
         trans_cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_mcp_transport_frames())
 
-        ttk.Label(f1, text="超时(ms):").pack(side="left")
+        ttk.Label(f1, text=self._t("lbl_timeout_ms")).pack(side="left")
         self.mcp_timeout_var = tk.StringVar(value="30000")
         ttk.Entry(f1, textvariable=self.mcp_timeout_var, width=8).pack(side="left", padx=(4, 0))
 
         f2 = ttk.Frame(form_box)
         f2.pack(fill="x", pady=(0, 5))
-        ttk.Label(f2, text="安全审批:").pack(side="left")
-        self.mcp_appr_var = tk.StringVar(value="trusted (免审直通)")
+        ttk.Label(f2, text=self._t("lbl_sec_appr")).pack(side="left")
+        self.mcp_appr_var = tk.StringVar(value=self._t("mcp_appr_trusted"))
         ttk.Combobox(
             f2,
             textvariable=self.mcp_appr_var,
-            values=["trusted (免审直通)", "ask (接入代审与人工弹窗)"],
+            values=[self._t("mcp_appr_trusted"), self._t("mcp_appr_ask")],
             state="readonly",
-            width=24,
+            width=25,
         ).pack(side="left", padx=(4, 12))
 
         self.mcp_keepalive_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(f2, text="stdio 常驻连接复用 (Keep-Alive)", variable=self.mcp_keepalive_var).pack(side="left")
+        ttk.Checkbutton(f2, text=self._t("chk_keepalive"), variable=self.mcp_keepalive_var).pack(side="left")
 
         f3 = ttk.Frame(form_box)
         f3.pack(fill="x", pady=(0, 6))
-        ttk.Label(f3, text="描述备注:").pack(side="left")
+        ttk.Label(f3, text=self._t("lbl_desc")).pack(side="left")
         self.mcp_desc_var = tk.StringVar()
         ttk.Entry(f3, textvariable=self.mcp_desc_var).pack(side="left", fill="x", expand=True, padx=(4, 0))
 
-        # Dynamic transport frames container
         self.mcp_dyn_holder = ttk.Frame(form_box)
         self.mcp_dyn_holder.pack(fill="both", expand=True)
 
@@ -1381,8 +1513,8 @@ class BridgeConsoleWindow:
         self.mcp_stdio_frame = ttk.Frame(self.mcp_dyn_holder)
         sc1 = ttk.Frame(self.mcp_stdio_frame)
         sc1.pack(fill="x", pady=(0, 4))
-        ttk.Button(sc1, text="浏览...", width=7, command=self._mcp_browse_cmd).pack(side="right")
-        ttk.Label(sc1, text="Command:", width=10).pack(side="left")
+        ttk.Button(sc1, text=self._t("btn_browse"), width=8, command=self._mcp_browse_cmd).pack(side="right")
+        ttk.Label(sc1, text="Command:", width=11).pack(side="left")
         self.mcp_cmd_var = tk.StringVar()
         ttk.Entry(sc1, textvariable=self.mcp_cmd_var, font=("Consolas", 9)).pack(
             side="left", fill="x", expand=True, padx=(4, 6)
@@ -1390,20 +1522,18 @@ class BridgeConsoleWindow:
 
         sc2 = ttk.Frame(self.mcp_stdio_frame)
         sc2.pack(fill="x", pady=(0, 4))
-        ttk.Button(sc2, text="目录...", width=7, command=self._mcp_browse_cwd).pack(side="right")
-        ttk.Label(sc2, text="工作目录:", width=10).pack(side="left")
+        ttk.Button(sc2, text=self._t("btn_dir"), width=8, command=self._mcp_browse_cwd).pack(side="right")
+        ttk.Label(sc2, text=self._t("lbl_cwd"), width=11).pack(side="left")
         self.mcp_cwd_var = tk.StringVar()
         ttk.Entry(sc2, textvariable=self.mcp_cwd_var, font=("Consolas", 9)).pack(
             side="left", fill="x", expand=True, padx=(4, 6)
         )
 
-        ttk.Label(self.mcp_stdio_frame, text="Args 参数 (每行一个参数，无需额外加引号):").pack(anchor="w")
+        ttk.Label(self.mcp_stdio_frame, text=self._t("lbl_mcp_args")).pack(anchor="w")
         self.mcp_args_txt = tk.Text(self.mcp_stdio_frame, height=3, font=("Consolas", 9), wrap="none")
         self.mcp_args_txt.pack(fill="x", pady=(2, 4))
 
-        ttk.Label(self.mcp_stdio_frame, text="Env 环境变量 (每行 KEY=VALUE；含 KEY/TOKEN/SECRET 自动加密隔离):").pack(
-            anchor="w"
-        )
+        ttk.Label(self.mcp_stdio_frame, text=self._t("lbl_mcp_env")).pack(anchor="w")
         self.mcp_env_txt = tk.Text(self.mcp_stdio_frame, height=3, font=("Consolas", 9), wrap="none")
         self.mcp_env_txt.pack(fill="both", expand=True, pady=(2, 4))
 
@@ -1422,7 +1552,7 @@ class BridgeConsoleWindow:
         self.mcp_show_tok_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             hc2,
-            text="显示",
+            text=self._t("chk_show"),
             variable=self.mcp_show_tok_var,
             command=lambda: self.mcp_token_entry.configure(show="" if self.mcp_show_tok_var.get() else "*"),
         ).pack(side="right")
@@ -1431,14 +1561,14 @@ class BridgeConsoleWindow:
         self.mcp_token_entry = ttk.Entry(hc2, textvariable=self.mcp_token_var, show="*", font=("Consolas", 9))
         self.mcp_token_entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
 
-        ttk.Label(self.mcp_http_frame, text="自定义请求头 Headers (每行 Header-Name: Value):").pack(anchor="w")
+        ttk.Label(self.mcp_http_frame, text=self._t("lbl_mcp_headers")).pack(anchor="w")
         self.mcp_headers_txt = tk.Text(self.mcp_http_frame, height=5, font=("Consolas", 9), wrap="none")
         self.mcp_headers_txt.pack(fill="both", expand=True, pady=(2, 4))
 
         save_row = ttk.Frame(form_box)
         save_row.pack(fill="x", pady=(6, 0))
-        ttk.Button(save_row, text="💾 保存并热应用", command=self._mcp_save_form).pack(side="right")
-        self.mcp_status_var = tk.StringVar(value="选择上方服务编辑，或点「新建服务」添加")
+        ttk.Button(save_row, text=self._t("btn_mcp_save"), command=self._mcp_save_form).pack(side="right")
+        self.mcp_status_var = tk.StringVar(value=self._t("mcp_status_init"))
         ttk.Label(save_row, textvariable=self.mcp_status_var, foreground="#2563eb").pack(
             side="left", fill="x", expand=True
         )
@@ -1446,29 +1576,29 @@ class BridgeConsoleWindow:
         # Right Tool Inspector
         it1 = ttk.Frame(insp_box)
         it1.pack(fill="x", pady=(0, 4))
-        ttk.Button(it1, text="▶ 试运行", command=self._mcp_run_tool_sandbox_async).pack(side="right")
-        ttk.Label(it1, text="可用工具:").pack(side="left")
+        ttk.Button(it1, text=self._t("btn_try_run"), command=self._mcp_run_tool_sandbox_async).pack(side="right")
+        ttk.Label(it1, text=self._t("lbl_avail_tools")).pack(side="left")
         self.mcp_tool_var = tk.StringVar()
         self.mcp_tool_cb = ttk.Combobox(it1, textvariable=self.mcp_tool_var, state="readonly")
         self.mcp_tool_cb.pack(side="left", fill="x", expand=True, padx=(6, 6))
         self.mcp_tool_cb.bind("<<ComboboxSelected>>", self._on_mcp_tool_selected)
 
-        self.mcp_tool_desc_var = tk.StringVar(value="先对服务执行「测试连接 & 刷新工具」即可在此在线调试")
+        self.mcp_tool_desc_var = tk.StringVar(value=self._t("mcp_insp_init"))
         mcp_desc_lbl = ttk.Label(insp_box, textvariable=self.mcp_tool_desc_var, foreground="#475569")
         mcp_desc_lbl.pack(fill="x", anchor="w", pady=(0, 4))
         bind_auto_wrap(mcp_desc_lbl, pad=16, min_wrap=180)
 
-        ttk.Label(insp_box, text="调用参数 arguments (JSON):").pack(anchor="w")
+        ttk.Label(insp_box, text=self._t("lbl_call_args")).pack(anchor="w")
         self.mcp_call_args_txt = tk.Text(insp_box, height=5, font=("Consolas", 9), wrap="word")
         self.mcp_call_args_txt.insert("1.0", "{\n}")
         self.mcp_call_args_txt.pack(fill="x", pady=(2, 6))
 
-        ttk.Label(insp_box, text="试运行返回结果:").pack(anchor="w")
+        ttk.Label(insp_box, text=self._t("lbl_call_out")).pack(anchor="w")
         out_holder = tk.Frame(insp_box, bg="#0f172a")
         out_holder.pack(fill="both", expand=True, pady=(2, 0))
         self.mcp_call_out_txt = tk.Text(
             out_holder,
-            height=8,
+            height=6,
             bg="#0f172a",
             fg="#e2e8f0",
             font=("Consolas", 9),
@@ -1493,12 +1623,12 @@ class BridgeConsoleWindow:
             self.mcp_stdio_frame.pack(fill="both", expand=True)
 
     def _mcp_browse_cmd(self) -> None:
-        path = filedialog.askopenfilename(title="选择 MCP 可执行程序或脚本")
+        path = filedialog.askopenfilename(title=self._t("dlg_browse_cmd"))
         if path:
             self.mcp_cmd_var.set(path)
 
     def _mcp_browse_cwd(self) -> None:
-        path = filedialog.askdirectory(title="选择 MCP 服务工作目录")
+        path = filedialog.askdirectory(title=self._t("dlg_browse_cwd"))
         if path:
             self.mcp_cwd_var.set(path)
 
@@ -1508,7 +1638,7 @@ class BridgeConsoleWindow:
         self.mcp_enabled_var.set(True)
         self.mcp_trans_var.set("stdio")
         self.mcp_timeout_var.set("30000")
-        self.mcp_appr_var.set("trusted (免审直通)")
+        self.mcp_appr_var.set(self._t("mcp_appr_trusted"))
         self.mcp_keepalive_var.set(True)
         self.mcp_desc_var.set("")
         self.mcp_cmd_var.set("")
@@ -1519,7 +1649,7 @@ class BridgeConsoleWindow:
         self.mcp_token_var.set("")
         self.mcp_headers_txt.delete("1.0", "end")
         self._sync_mcp_transport_frames()
-        self.mcp_status_var.set("已清空表单，请填写新 MCP 服务参数后点保存")
+        self.mcp_status_var.set(self._t("mcp_status_cleared"))
 
     def _on_mcp_tree_select(self, _ev=None) -> None:
         sel = self.mcp_tree.selection()
@@ -1534,7 +1664,7 @@ class BridgeConsoleWindow:
         self.mcp_trans_var.set(full.get("transport", "stdio"))
         self.mcp_timeout_var.set(str(full.get("timeout_ms", 30000)))
         self.mcp_appr_var.set(
-            "ask (接入代审与人工弹窗)" if full.get("approval") == "ask" else "trusted (免审直通)"
+            self._t("mcp_appr_ask") if full.get("approval") == "ask" else self._t("mcp_appr_trusted")
         )
         self.mcp_keepalive_var.set(bool(full.get("keep_alive", True)))
         self.mcp_desc_var.set(full.get("description", ""))
@@ -1570,7 +1700,7 @@ class BridgeConsoleWindow:
             self._on_mcp_tool_selected()
         else:
             self.mcp_tool_var.set("")
-            self.mcp_tool_desc_var.set(f"服务 [{server_id}] 尚未缓存工具列表，请点击上方「测试连接 & 刷新工具」")
+            self.mcp_tool_desc_var.set(self._t("mcp_insp_unprobed", sid=server_id))
 
     def _on_mcp_tool_selected(self, _ev=None) -> None:
         tname = self.mcp_tool_var.get()
@@ -1579,9 +1709,9 @@ class BridgeConsoleWindow:
                 schema = t.get("inputSchema") or {}
                 props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
                 req_fields = schema.get("required") if isinstance(schema.get("required"), list) else []
-                desc = t.get("description") or "(无描述)"
+                desc = t.get("description") or self._t("mcp_no_desc")
                 if req_fields:
-                    desc += f" | 必填参数: {', '.join(str(x) for x in req_fields)}"
+                    desc += f" | {self._t('mcp_req_fields')}: {', '.join(str(x) for x in req_fields)}"
                 self.mcp_tool_desc_var.set(desc[:220])
                 template: Dict[str, Any] = {}
                 for k, p_info in props.items():
@@ -1644,11 +1774,11 @@ class BridgeConsoleWindow:
         try:
             norm = self.mcp_mgr.upsert_server(sid, payload, bearer_token=bearer, persist=True)
         except Exception as exc:
-            messagebox.showerror("保存 MCP 服务失败", str(exc))
+            messagebox.showerror(self._t("dlg_save_mcp_fail"), str(exc))
             return
 
-        self.mcp_status_var.set(f"✓ 已保存 [{norm['id']}]，正在后台探活并同步 manifest...")
-        self.enqueue_log(f"[ui] 已保存 MCP 服务 [{norm['id']}] ({trans}, approval={appr})")
+        self.mcp_status_var.set(self._t("mcp_status_saved", sid=norm["id"]))
+        self.enqueue_log(self._t("log_mcp_saved", sid=norm["id"], trans=trans, appr=appr))
         self.refresh_all_views()
         if norm["id"] in self.mcp_tree.get_children():
             self.mcp_tree.selection_set(norm["id"])
@@ -1659,9 +1789,9 @@ class BridgeConsoleWindow:
         def _worker() -> None:
             res = self.mcp_mgr.probe_server(server_id)
             if res["ok"]:
-                msg = f"✓ [{server_id}] 连接成功 ({res['latency_ms']}ms)，发现 {len(res['tools'])} 个工具"
+                msg = self._t("mcp_probe_ok", sid=server_id, ms=res["latency_ms"], n=len(res["tools"]))
             else:
-                msg = f"✕ [{server_id}] 连接失败: {res['error'][:90]}"
+                msg = self._t("mcp_probe_fail", sid=server_id, err=res["error"][:90])
             self.enqueue_log(f"[mcp] {msg}")
             self.root.after(0, lambda: self._after_probe_ui(server_id, msg))
 
@@ -1677,40 +1807,40 @@ class BridgeConsoleWindow:
     def _mcp_toggle_selected(self) -> None:
         for sid in self.mcp_tree.selection():
             self.mcp_mgr.set_enabled(sid)
-            self.enqueue_log(f"[ui] 已切换 MCP 服务启停状态: {sid}")
+            self.enqueue_log(self._t("log_mcp_toggled", sid=sid))
 
     def _mcp_delete_selected(self) -> None:
         sel = self.mcp_tree.selection()
         if not sel:
             return
         sid = sel[0]
-        if not messagebox.askyesno("确认删除", f"确定要删除 MCP 服务 [{sid}] 吗？"):
+        if not messagebox.askyesno(self._t("dlg_confirm_del"), self._t("dlg_confirm_del_mcp", sid=sid)):
             return
         self.mcp_mgr.remove_server(sid)
-        self.enqueue_log(f"[ui] 已删除 MCP 服务: {sid}")
+        self.enqueue_log(self._t("log_mcp_deleted", sid=sid))
         self._mcp_new_form()
 
     def _mcp_probe_selected_async(self) -> None:
         sel = self.mcp_tree.selection()
         sid = sel[0] if sel else self.mcp_id_var.get().strip()
         if not sid:
-            messagebox.showinfo("提示", "请先选中一个 MCP 服务")
+            messagebox.showinfo(self._t("dlg_info"), self._t("dlg_pick_mcp"))
             return
-        self.mcp_status_var.set(f"正在连接探测 [{sid}]...")
+        self.mcp_status_var.set(self._t("mcp_probing_one", sid=sid))
         self._probe_server_bg(sid)
 
     def _mcp_probe_all_async(self) -> None:
         enabled_ids = [s["config"]["id"] for s in self.mcp_mgr.snapshot() if s["config"].get("enabled", True)]
         if not enabled_ids:
-            self.mcp_status_var.set("当前没有已启用的 MCP 服务")
+            self.mcp_status_var.set(self._t("mcp_no_enabled"))
             return
-        self.mcp_status_var.set(f"正在批量探测 {len(enabled_ids)} 个已启用服务...")
+        self.mcp_status_var.set(self._t("mcp_probing_all", n=len(enabled_ids)))
         for sid in enabled_ids:
             self._probe_server_bg(sid)
 
     def _mcp_open_json_import_modal(self) -> None:
         dlg = tk.Toplevel(self.root)
-        dlg.title(f"{APP_DISPLAY_NAME} · 粘贴 JSON 导入 MCP 服务")
+        dlg.title(self._t("win_title_import_json", app=APP_DISPLAY_NAME))
         w, h = self._px(620), self._px(420)
         dlg.minsize(self._px(540), self._px(360))
         dlg.geometry(f"{w}x{h}")
@@ -1719,10 +1849,7 @@ class BridgeConsoleWindow:
 
         box = ttk.Frame(dlg, padding=self._px(12))
         box.pack(fill="both", expand=True)
-        lbl = ttk.Label(
-            box,
-            text='支持直接粘贴 Claude Desktop / Cursor 标准 `{"mcpServers": {...}}` 或单服务 JSON 配置片段：',
-        )
+        lbl = ttk.Label(box, text=self._t("json_modal_hint"))
         lbl.pack(fill="x", anchor="w", pady=(0, 6))
         bind_auto_wrap(lbl)
 
@@ -1738,10 +1865,11 @@ class BridgeConsoleWindow:
             try:
                 cnt, ids = self.mcp_mgr.import_json_snippet(raw, persist=True)
             except Exception as exc:
-                messagebox.showerror("导入失败", str(exc), parent=dlg)
+                messagebox.showerror(self._t("dlg_import_fail"), str(exc), parent=dlg)
                 return
-            self.enqueue_log(f"[ui] 通过 JSON 成功导入 {cnt} 个 MCP 服务: {', '.join(ids)}")
-            self.mcp_status_var.set(f"✓ 成功导入 {cnt} 个服务 ({', '.join(ids)})，正在后台探活...")
+            ids_str = ", ".join(ids)
+            self.enqueue_log(self._t("log_mcp_imported", cnt=cnt, ids=ids_str))
+            self.mcp_status_var.set(self._t("mcp_import_ok", cnt=cnt, ids=ids_str))
             dlg.destroy()
             self.refresh_all_views()
             for sid in ids:
@@ -1749,37 +1877,37 @@ class BridgeConsoleWindow:
 
         b_row = ttk.Frame(box)
         b_row.pack(fill="x")
-        ttk.Button(b_row, text="取消", command=dlg.destroy).pack(side="right")
-        ttk.Button(b_row, text="✓ 解析并导入", command=_do_import).pack(side="right", padx=(0, 8))
+        ttk.Button(b_row, text=self._t("btn_cancel"), command=dlg.destroy).pack(side="right")
+        ttk.Button(b_row, text=self._t("btn_parse_import"), command=_do_import).pack(side="right", padx=(0, 8))
 
     def _mcp_run_tool_sandbox_async(self) -> None:
         sel = self.mcp_tree.selection()
         sid = sel[0] if sel else self.mcp_id_var.get().strip()
         tname = self.mcp_tool_var.get().strip()
         if not sid or not tname:
-            messagebox.showinfo("提示", "请先选中服务并选择一个已探测到的工具")
+            messagebox.showinfo(self._t("dlg_info"), self._t("dlg_pick_mcp_tool"))
             return
         raw_args = self.mcp_call_args_txt.get("1.0", "end").strip() or "{}"
         try:
             args_obj = json.loads(raw_args)
             if not isinstance(args_obj, dict):
-                raise ValueError("参数必须是 JSON 对象 {...}")
+                raise ValueError(self._t("dlg_json_must_obj"))
         except Exception as exc:
-            messagebox.showerror("参数 JSON 错误", str(exc))
+            messagebox.showerror(self._t("dlg_json_err"), str(exc))
             return
 
         self.mcp_call_out_txt.delete("1.0", "end")
-        self.mcp_call_out_txt.insert("1.0", f"正在调用 {sid} -> {tname} ...")
+        self.mcp_call_out_txt.insert("1.0", self._t("mcp_calling", sid=sid, tool=tname))
 
         def _worker() -> None:
             started = time.perf_counter()
             try:
                 res = self.mcp_mgr.call_tool(sid, tname, args_obj)
                 ms = int((time.perf_counter() - started) * 1000)
-                pretty = f"// 调用成功 ({ms}ms)\n" + json.dumps(res, ensure_ascii=False, indent=2)
+                pretty = self._t("mcp_call_ok", ms=ms) + json.dumps(res, ensure_ascii=False, indent=2)
             except Exception as exc:
                 ms = int((time.perf_counter() - started) * 1000)
-                pretty = f"// 调用失败 ({ms}ms)\n{exc}"
+                pretty = self._t("mcp_call_fail", ms=ms, err=str(exc))
             self.root.after(
                 0, lambda p=pretty: (self.mcp_call_out_txt.delete("1.0", "end"), self.mcp_call_out_txt.insert("1.0", p))
             )
@@ -1791,6 +1919,12 @@ class BridgeConsoleWindow:
     def _periodic_tick(self) -> None:
         if self._closing:
             return
+        # Follow OS language dynamically if configured in auto mode
+        if self._follow_system_lang and int(time.time()) % 3 == 0:
+            detected = i18n.detect_system_language()
+            if detected != self.lang:
+                self.set_language(detected)
+
         drained = 0
         while drained < 80:
             try:
@@ -1800,13 +1934,14 @@ class BridgeConsoleWindow:
             drained += 1
             self.log_text.configure(state="normal")
             tag = ""
-            if "denied" in line or "红线" in line or "拦截" in line or "失败" in line:
+            low = line.lower()
+            if "denied" in low or "failed" in low or "红线" in line or "拦截" in line or "失败" in line:
                 tag = "denied"
-            elif "auto-approved" in line or "代我审核" in line:
+            elif "auto-approved" in low or "auto-review" in low or "代我审核" in line:
                 tag = "ai"
-            elif "[mcp]" in line:
+            elif "[mcp]" in low:
                 tag = "mcp"
-            elif "exec " in line or "handled " in line or "连接成功" in line:
+            elif "exec " in low or "handled " in low or "connected" in low or "连接成功" in line:
                 tag = "approved"
             if tag:
                 self.log_text.insert("end", line + "\n", tag)
@@ -1829,16 +1964,16 @@ class BridgeConsoleWindow:
         sess_map = {s["workspace"]: s for s in self.daemon.shell_mgr.snapshot()}
         active_cnt = sum(1 for s in sess_map.values() if s.get("alive"))
         if self.daemon.paused:
-            self.status_var.set(f"⏸ 已暂停监听 · 会话 {len(ws_list)} 个")
+            self.status_var.set(self._t("status_paused", ws=len(ws_list)))
             self.status_lbl.configure(bg="#fef3c7", fg="#b45309")
         else:
-            self.status_var.set(f"● 运行中 · 会话 {len(ws_list)} 个 · 活跃终端 {active_cnt} 个")
+            self.status_var.set(self._t("status_running", ws=len(ws_list), act=active_cnt))
             self.status_lbl.configure(bg="#ecfdf5", fg="#047857")
 
-        pol_lbl = POLICY_LABELS.get(self.engine.policy, POLICY_LABELS["ask"])
+        pol_lbl = self._policy_labels.get(self.engine.policy, self._policy_labels["ask"])
         if self.policy_var.get() != pol_lbl:
             self.policy_var.set(pol_lbl)
-        ar_lbl = AUTO_REVIEW_LABELS.get(self.reviewer.mode, AUTO_REVIEW_LABELS["off"])
+        ar_lbl = self._ar_labels.get(self.reviewer.mode, self._ar_labels["off"])
         if self.ar_top_var.get() != ar_lbl:
             self.ar_top_var.set(ar_lbl)
 
@@ -1860,7 +1995,7 @@ class BridgeConsoleWindow:
                 values=(
                     sess_id,
                     disp_ws,
-                    info["mode"] if info else "idle (按需唤醒)",
+                    info["mode"] if info else self._t("mode_idle"),
                     info["pid"] or "-" if info else "-",
                     info["backend"] or "-" if info else "-",
                 ),
@@ -1872,7 +2007,7 @@ class BridgeConsoleWindow:
 
         # 3. Pending tickets
         tickets = self.engine.get_pending_tickets()
-        self.nb.tab(self.tab_pending, text=f" 待审命令 ({len(tickets)}) ")
+        self.nb.tab(self.tab_pending, text=self._t("tab_pending", n=len(tickets)))
         existing_sel = self.pend_tree.selection()
         for item in self.pend_tree.get_children():
             self.pend_tree.delete(item)
@@ -1886,7 +2021,7 @@ class BridgeConsoleWindow:
                     t.ticket_id,
                     t.session_id,
                     t.source,
-                    "高危" if t.high_risk else "常规",
+                    self._t("risk_high") if t.high_risk else self._t("risk_normal"),
                     t.display_workspace,
                     t.redacted_command[:100],
                 ),
@@ -1900,16 +2035,16 @@ class BridgeConsoleWindow:
             self.rl_tree.delete(item)
         for idx, r in enumerate(self.engine.redline_rules):
             pat_disp = r.get("pattern") or f"{r.get('argv0') or r.get('argv0_list')}  /{r.get('args_regex', '')}/"
-            kind_disp = "内置硬红线" if r.get("builtin") else f"自定义 ({r.get('kind')})"
+            kind_disp = self._t("rl_builtin") if r.get("builtin") else self._t("rl_custom_fmt", kind=r.get("kind"))
             self.rl_tree.insert(
                 "",
                 "end",
                 iid=r["id"],
                 tags=("odd" if idx % 2 else "even",),
                 values=(
-                    "已启用" if r.get("enabled", True) else "已禁用",
+                    self._t("st_enabled") if r.get("enabled", True) else self._t("st_disabled"),
                     kind_disp,
-                    r.get("name", ""),
+                    i18n.localize_redline_name(r, self.lang),
                     pat_disp,
                 ),
             )
@@ -1927,7 +2062,7 @@ class BridgeConsoleWindow:
                 iid=r["id"],
                 tags=("odd" if idx % 2 else "even",),
                 values=(
-                    "已启用" if r.get("enabled", True) else "已禁用",
+                    self._t("st_enabled") if r.get("enabled", True) else self._t("st_disabled"),
                     r["kind"],
                     r["pattern"],
                     r.get("note", ""),
@@ -1944,9 +2079,11 @@ class BridgeConsoleWindow:
         for item in self.ar_tree.get_children():
             self.ar_tree.delete(item)
         for idx, h in enumerate(self.reviewer.get_history()):
-            v_disp = {"approve": "✓ 自动放行", "deny": "✕ 自动拒绝", "escalate": "↗ 转交人工"}.get(
-                h["verdict"], h["verdict"]
-            )
+            v_disp = {
+                "approve": self._t("v_approve"),
+                "deny": self._t("v_deny"),
+                "escalate": self._t("v_escalate"),
+            }.get(h["verdict"], h["verdict"])
             self.ar_tree.insert(
                 "",
                 "end",
@@ -1964,7 +2101,7 @@ class BridgeConsoleWindow:
 
         # 7. MCP servers table
         mcp_snaps = self.mcp_mgr.snapshot()
-        self.nb.tab(self.tab_mcp, text=f" MCP 服务 ({len(mcp_snaps)}) ")
+        self.nb.tab(self.tab_mcp, text=self._t("tab_mcp", n=len(mcp_snaps)))
         mcp_sel = set(self.mcp_tree.selection())
         for item in self.mcp_tree.get_children():
             self.mcp_tree.delete(item)
@@ -1972,26 +2109,35 @@ class BridgeConsoleWindow:
             cfg_s = s["config"]
             rt_s = s["runtime"]
             sid = cfg_s["id"]
-            st_txt = "✓ 已启用" if cfg_s.get("enabled", True) else "⏸ 已禁用"
-            appr_txt = "ask (需审)" if cfg_s.get("approval") == "ask" else "trusted (免审)"
+            st_txt = self._t("mcp_st_on") if cfg_s.get("enabled", True) else self._t("mcp_st_off")
+            appr_txt = (
+                self._t("mcp_appr_ask_short")
+                if cfg_s.get("approval") == "ask"
+                else self._t("mcp_appr_trusted_short")
+            )
             if cfg_s["transport"] == "http":
                 conn_txt = "Streamable HTTP"
             else:
                 conn_txt = (
-                    ("常驻 (已连接)" if s["connected"] else "常驻 (按需唤醒)")
+                    (self._t("mcp_conn_ka_on") if s["connected"] else self._t("mcp_conn_ka_idle"))
                     if cfg_s.get("keep_alive", True)
-                    else "单次短连"
+                    else self._t("mcp_conn_oneshot")
                 )
             rt_state = rt_s.get("status", "idle")
             if rt_state == "ready":
                 t_names = ", ".join(t["name"] for t in (rt_s.get("tools") or [])[:4])
-                probe_txt = f"就绪 · {len(rt_s.get('tools') or [])} 个工具 ({rt_s.get('latency_ms', 0)}ms): {t_names}"
+                probe_txt = self._t(
+                    "mcp_probe_ready",
+                    n=len(rt_s.get("tools") or []),
+                    ms=rt_s.get("latency_ms", 0),
+                    names=t_names,
+                )
             elif rt_state == "error":
-                probe_txt = f"错误: {rt_s.get('error', '')[:60]}"
+                probe_txt = self._t("mcp_probe_err", err=rt_s.get("error", "")[:60])
             elif rt_state == "disabled":
-                probe_txt = "已禁用"
+                probe_txt = self._t("st_disabled")
             else:
-                probe_txt = "未探测 (点击测试连接获取工具)"
+                probe_txt = self._t("mcp_probe_unprobed")
             self.mcp_tree.insert(
                 "",
                 "end",
