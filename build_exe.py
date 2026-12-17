@@ -106,6 +106,10 @@ def main() -> int:
     ico_path = write_multi_size_ico(ROOT / "build" / "app.ico")
     print(f"[build] generated icon: {ico_path}")
 
+    stage_dir = ROOT / "build" / "dist_stage"
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
     cmd = [
         sys.executable,
         "-m",
@@ -114,6 +118,8 @@ def main() -> int:
         "--clean",
         "--onefile",
         "--windowed",
+        "--distpath",
+        str(stage_dir),
         "--name",
         EXE_NAME,
         "--icon",
@@ -133,6 +139,7 @@ def main() -> int:
         "mcp_manager",
         "mcp_stdio_client",
         "policy_engine",
+        "tray_icon",
         "workspace_resolver",
     ):
         cmd.extend(["--hidden-import", mod])
@@ -143,20 +150,41 @@ def main() -> int:
     if cp.returncode != 0:
         return cp.returncode
 
-    built_exe = ROOT / "dist" / f"{EXE_NAME}.exe"
-    if not built_exe.is_file():
-        print("[build] ERROR: expected output EXE not found:", built_exe, file=sys.stderr)
+    staged_exe = stage_dir / f"{EXE_NAME}.exe"
+    if not staged_exe.is_file():
+        print("[build] ERROR: expected output EXE not found:", staged_exe, file=sys.stderr)
         return 1
 
-    root_copy = ROOT / f"{EXE_NAME}.exe"
-    try:
-        shutil.copy2(built_exe, root_copy)
-        print(f"[build] copied standalone EXE to: {root_copy}")
-    except PermissionError:
-        print(f"[build] note: {root_copy} is currently in use; updated EXE is ready at {built_exe}")
+    def _deploy_exe(target: Path) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        old_bak = target.with_name(target.name + ".old")
+        if old_bak.exists():
+            try:
+                old_bak.unlink()
+            except OSError:
+                pass
+        try:
+            shutil.copy2(staged_exe, target)
+            print(f"[build] deployed standalone EXE to: {target}")
+            return
+        except PermissionError:
+            pass
+        # Windows allows renaming a currently running EXE so the new EXE can take its exact path
+        try:
+            if target.exists():
+                target.replace(old_bak)
+            shutil.copy2(staged_exe, target)
+            print(f"[build] hot-replaced running EXE at: {target} (previous moved to {old_bak.name})")
+        except OSError as exc:
+            print(f"[build] note: {target} is locked ({exc}); fresh build is at {staged_exe}")
 
-    size_mb = built_exe.stat().st_size / (1024 * 1024)
-    print(f"[build] SUCCESS: {built_exe} ({size_mb:.2f} MB)")
+    dist_exe = ROOT / "dist" / f"{EXE_NAME}.exe"
+    root_copy = ROOT / f"{EXE_NAME}.exe"
+    _deploy_exe(dist_exe)
+    _deploy_exe(root_copy)
+
+    size_mb = staged_exe.stat().st_size / (1024 * 1024)
+    print(f"[build] SUCCESS: {dist_exe} ({size_mb:.2f} MB)")
     return 0
 
 

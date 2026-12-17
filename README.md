@@ -42,9 +42,10 @@ Every command from `.shell`, `run_command`, and `ask`-mode external `mcp_call` p
    - Modes: `off`, `strict` (auto-approves `low`-risk read-only checks only), and `balanced` (auto-approves routine `low`/`medium` dev/test commands, escalates high-risk or ambiguous commands) with custom user policy notes.
    - Native stdlib support for **OpenAI-compatible**, **Anthropic Messages**, and **Google Gemini** APIs; API keys are isolated in `.auto_review_secret.json`.
    - **Hard Code Guardrails**: Zero-tool single-turn JSON judgment with untrusted command isolation; any static high-risk trait or `high` model risk rating forcibly downgrades `approve` to `escalate` (human GUI popup); timeouts or errors always fail-safe to human popup.
-4. **Bilingual High-DPI 6-Tab Guardian Console & Topmost Approval Popup**
+4. **Bilingual High-DPI 6-Tab Guardian Console, System Tray & Topmost Approval Popup**
    - **Automatic OS Display Language Sync (`i18n.py`)**: Automatically displays in **English** or **Simplified Chinese** following your system UI language in real time (optional override via `GDB_LANG=en|zh`).
-   - Topmost bottom-right approval card (`Allow Once` / `Allow Session` / `Whitelist` / `Deny`) with bottom-anchored action buttons and dynamic minimum sizing so buttons never clip regardless of content length or window resizing.
+   - **System Tray (Notification Area) Integration (`tray_icon.py`)**: Minimizing the window retracts it cleanly into the Windows system tray rather than cluttering the taskbar. Clicking the close (`X`) button prompts whether to **Minimize to Tray** or **Exit Application** with a **"Remember my choice"** checkbox (resettable anytime from the footer badge or tray right-click menu).
+   - Topmost bottom-right approval card (`Allow Once` / `Allow Session` / `Whitelist` / `Deny`) with bottom-anchored action buttons and dynamic minimum sizing so buttons never clip — continuing to pop up reliably even while minimized to the system tray.
    - 6-tab management console with High-DPI scaling awareness: **Monitor & Sessions**, **Pending Queue**, **Command Redlines** (with interactive Sandbox Tester), **Command Whitelist**, **AI Auto-Review**, and **MCP Services** (with Claude Desktop / Cursor `mcpServers` JSON paste-import, `.mcp_secrets.json` credential isolation, and live Tool Inspector sandbox).
 
 ## Installation & Standalone EXE Build
@@ -82,7 +83,7 @@ python daemon.py --seed --once
 All four self-contained test suites use isolated temporary directories and never touch real `%USERPROFILE%\.gemini` sessions:
 
 ```cmd
-python -m py_compile i18n.py workspace_resolver.py mcp_manager.py policy_engine.py auto_reviewer.py gui_console.py daemon.py bridge.py interactive_shell.py build_exe.py
+python -m py_compile tray_icon.py i18n.py workspace_resolver.py mcp_manager.py policy_engine.py auto_reviewer.py gui_console.py daemon.py bridge.py interactive_shell.py build_exe.py
 python test_roundtrip.py
 python test_interactive.py
 python test_daemon_policy.py
@@ -94,7 +95,8 @@ python test_mcp_gui.py
 ```text
 gemini-desktop-bridge/
   daemon.py               # Unified single-process daemon entry (MCP + ConPTY + GUI)
-  gui_console.py          # Bilingual High-DPI 6-tab Tkinter console & topmost approval popup
+  gui_console.py          # Bilingual High-DPI 6-tab Tkinter console, close dialog & approval popup
+  tray_icon.py            # Pure-stdlib Win32 system tray (notification area) icon & context menu
   i18n.py                 # System display language detector & English / Chinese UI dictionary
   workspace_resolver.py   # Maps c_* sessions to real folders in Gemini connected_folders.json
   mcp_manager.py          # Dual-transport MCP manager (stdio Keep-Alive + Streamable HTTP + secrets)

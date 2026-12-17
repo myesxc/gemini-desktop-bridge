@@ -28,6 +28,7 @@ import bridge
 import i18n
 import mcp_manager
 import policy_engine
+import tray_icon
 import workspace_resolver
 
 try:
@@ -457,6 +458,8 @@ class ApprovalPopupWindow:
         x = max(20, sw - width - self._px(28))
         y = max(20, sh - height - self._px(72))
         win.geometry(f"{width}x{height}+{x}+{y}")
+        win.deiconify()
+        win.lift()
 
     def _update_countdown(self, ticket: policy_engine.PendingApprovalTicket, total: int) -> None:
         if self._countdown_lbl is not None and self._countdown_lbl.winfo_exists():
@@ -483,16 +486,24 @@ class ApprovalPopupWindow:
 class BridgeConsoleWindow:
     """Main 6-tab Guardian Daemon Console for Gemini Desktop Bridge."""
 
-    def __init__(self, daemon_service, root: Optional[tk.Tk] = None, lang: Optional[str] = None):
+    def __init__(
+        self,
+        daemon_service,
+        root: Optional[tk.Tk] = None,
+        lang: Optional[str] = None,
+        enable_tray: Optional[bool] = None,
+    ):
         enable_high_dpi()
         self.daemon = daemon_service
         self.engine: policy_engine.PolicyEngine = daemon_service.approver
         self.reviewer = daemon_service.reviewer
         self.mcp_mgr: mcp_manager.McpManager = daemon_service.mcp_mgr
+        owns_root = root is None
         self.root = root or tk.Tk()
         self._dpi_scale = get_dpi_scale(self.root)
 
-        cfg_lang = daemon_service.cfg.get("language") if isinstance(daemon_service.cfg, dict) else None
+        cfg_dict = daemon_service.cfg if isinstance(daemon_service.cfg, dict) else {}
+        cfg_lang = cfg_dict.get("language")
         explicit_lang = lang or (cfg_lang if cfg_lang and str(cfg_lang).lower() != "auto" else None)
         self._follow_system_lang = explicit_lang is None
         self.lang = i18n.detect_system_language(explicit_lang)
@@ -500,6 +511,13 @@ class BridgeConsoleWindow:
         self._label_to_policy = {v: k for k, v in self._policy_labels.items()}
         self._ar_labels = get_auto_review_labels(self.lang)
         self._label_to_ar = {v: k for k, v in self._ar_labels.items()}
+
+        raw_close = str(cfg_dict.get("close_action") or "ask").strip().lower()
+        self.close_action = raw_close if raw_close in ("ask", "minimize", "exit") else "ask"
+        self._in_tray = False
+        self._shown_tray_balloon = False
+        self._close_dlg: Optional[tk.Toplevel] = None
+        self._close_remember_var: Optional[tk.BooleanVar] = None
 
         self.root.title(self._t("win_title_main", app=APP_DISPLAY_NAME))
         self._icon_img = build_app_photo_icon(self.root)
@@ -523,6 +541,19 @@ class BridgeConsoleWindow:
             lang_getter=lambda: self.lang,
         )
 
+        self.tray: Optional[tray_icon.SystemTrayIcon] = None
+        use_tray = owns_root if enable_tray is None else bool(enable_tray)
+        if use_tray and os.name == "nt":
+            self.tray = tray_icon.SystemTrayIcon(
+                tooltip_getter=self._build_tray_tooltip,
+                menu_labels_getter=self._build_tray_menu_labels,
+                on_open=lambda: self.root.after(0, self.restore_from_tray),
+                on_toggle_pause=lambda: self.root.after(0, self._toggle_pause),
+                on_reset_close_pref=lambda: self.root.after(0, self.reset_close_preference),
+                on_exit=lambda: self.root.after(0, self.quit_app),
+            )
+            self.tray.start()
+
         # Hook callbacks into engine, reviewer, mcp_mgr, and daemon
         self.engine.set_gui_presenter(lambda _ticket: self.mark_dirty())
         self.engine._on_change = self.mark_dirty
@@ -535,7 +566,8 @@ class BridgeConsoleWindow:
         self._apply_window_geometry_and_minsize(initial=True)
         self.refresh_all_views()
 
-        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close_button)
+        self.root.bind("<Unmap>", self._on_root_unmap, add="+")
         self.root.after(150, self._periodic_tick)
 
     def _t(self, key: str, **kwargs: Any) -> str:
@@ -780,6 +812,18 @@ class BridgeConsoleWindow:
         )
         self.footer_author_lbl.pack(side="left")
         self.footer_author_lbl.bind("<Button-1>", self._open_project_repo)
+
+        self.footer_close_pref_lbl = tk.Label(
+            footer,
+            text="",
+            bg="#ffffff",
+            fg="#64748b",
+            font=("Microsoft YaHei UI", 8),
+            cursor="hand2",
+        )
+        self.footer_close_pref_lbl.pack(side="left", padx=(self._px(12), 0))
+        self.footer_close_pref_lbl.bind("<Button-1>", lambda _e: self.reset_close_preference())
+        self._refresh_footer_close_badge()
 
         # 3. Main Notebook
         self.nb = ttk.Notebook(self.root)
@@ -1976,6 +2020,9 @@ class BridgeConsoleWindow:
         ar_lbl = self._ar_labels.get(self.reviewer.mode, self._ar_labels["off"])
         if self.ar_top_var.get() != ar_lbl:
             self.ar_top_var.set(ar_lbl)
+        self._refresh_footer_close_badge()
+        if self.tray is not None:
+            self.tray.update_tooltip()
 
         # 2. Sessions table
         selected_ws = self._selected_workspace()
@@ -2148,11 +2195,238 @@ class BridgeConsoleWindow:
             if sid in mcp_sel:
                 self.mcp_tree.selection_add(sid)
 
-    def _on_close(self) -> None:
+    # ---- System Tray & Close Preference Management ----
+
+    def _build_tray_tooltip(self) -> str:
+        if self.daemon.paused:
+            return self._t("tray_tip_paused", app=APP_DISPLAY_NAME)
+        ws_cnt = len(self.daemon.current_workspaces())
+        return self._t("tray_tip_running", app=APP_DISPLAY_NAME, ws=ws_cnt)
+
+    def _build_tray_menu_labels(self) -> Dict[str, Any]:
+        return {
+            "open": self._t("tray_menu_open"),
+            "pause": self._t("tray_menu_resume") if self.daemon.paused else self._t("tray_menu_pause"),
+            "show_reset_close": self.close_action != "ask",
+            "reset_close": self._t("tray_menu_reset_close"),
+            "exit": self._t("tray_menu_exit"),
+        }
+
+    def _refresh_footer_close_badge(self) -> None:
+        if not hasattr(self, "footer_close_pref_lbl") or not self.footer_close_pref_lbl.winfo_exists():
+            return
+        if self.close_action == "minimize":
+            self.footer_close_pref_lbl.configure(text=self._t("footer_close_pref_min"))
+        elif self.close_action == "exit":
+            self.footer_close_pref_lbl.configure(text=self._t("footer_close_pref_exit"))
+        else:
+            self.footer_close_pref_lbl.configure(text="")
+
+    def set_close_preference(self, action: str, persist: bool = True) -> None:
+        norm = action if action in ("ask", "minimize", "exit") else "ask"
+        self.close_action = norm
+        if isinstance(self.daemon.cfg, dict):
+            self.daemon.cfg["close_action"] = norm
+        if persist and self.daemon.config_path:
+            cfg_path: Path = self.daemon.config_path
+            try:
+                existing: Dict[str, Any] = {}
+                if cfg_path.is_file():
+                    existing = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+                existing["close_action"] = norm
+                tmp = cfg_path.with_name(cfg_path.name + ".tmp")
+                tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(cfg_path)
+            except Exception:
+                pass
+        self._refresh_footer_close_badge()
+
+    def reset_close_preference(self) -> None:
+        self.set_close_preference("ask", persist=True)
+        self.enqueue_log(self._t("log_close_pref_reset"))
+
+    def _on_root_unmap(self, event) -> None:
+        """Intercept titlebar minimize (`iconic`) and retract cleanly into the system tray."""
+        if event.widget is not self.root or self._closing or self._in_tray:
+            return
+        try:
+            if self.root.state() == "iconic":
+                self.root.after(10, self.minimize_to_tray)
+        except Exception:
+            pass
+
+    def minimize_to_tray(self) -> None:
+        if self._closing:
+            return
+        if self._close_dlg is not None and self._close_dlg.winfo_exists():
+            self._close_dlg.destroy()
+            self._close_dlg = None
+        self._in_tray = True
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        self.enqueue_log(self._t("log_min_to_tray"))
+        if self.tray is not None:
+            self.tray.update_tooltip()
+            if not self._shown_tray_balloon:
+                self._shown_tray_balloon = True
+                self.tray.show_balloon(
+                    self._t("tray_balloon_title", app=APP_DISPLAY_NAME),
+                    self._t("tray_balloon_msg"),
+                )
+
+    def restore_from_tray(self) -> None:
+        if self._closing:
+            return
+        self._in_tray = False
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+        self.mark_dirty()
+
+    def _on_window_close_button(self) -> None:
+        """Handle clicking the window `X` button according to user preference."""
+        if self.close_action == "minimize":
+            self.minimize_to_tray()
+            return
+        if self.close_action == "exit":
+            self.quit_app()
+            return
+        self._show_close_confirm_dialog()
+
+    def _show_close_confirm_dialog(self) -> None:
+        if self._close_dlg is not None and self._close_dlg.winfo_exists():
+            self._close_dlg.lift()
+            self._close_dlg.focus_force()
+            return
+
+        dlg = tk.Toplevel(self.root)
+        self._close_dlg = dlg
+        dlg.title(self._t("close_dlg_title", app=APP_DISPLAY_NAME))
+        if self._icon_img is not None:
+            try:
+                dlg.iconphoto(False, self._icon_img)
+            except Exception:
+                pass
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        dlg.configure(bg="#ffffff")
+
+        box = tk.Frame(dlg, bg="#ffffff", padx=self._px(20), pady=self._px(16))
+        box.pack(fill="both", expand=True)
+
+        remember_var = tk.BooleanVar(value=False)
+        self._close_remember_var = remember_var
+
+        def _choose(choice: str) -> None:
+            remember = bool(remember_var.get())
+            if dlg.winfo_exists():
+                dlg.destroy()
+            self._close_dlg = None
+            if choice == "minimize":
+                if remember:
+                    self.set_close_preference("minimize", persist=True)
+                self.minimize_to_tray()
+            elif choice == "exit":
+                if remember:
+                    self.set_close_preference("exit", persist=True)
+                self.quit_app()
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: _choose("cancel"))
+        dlg.bind("<Escape>", lambda _e: _choose("cancel"))
+
+        # Pack bottom buttons FIRST so they are never clipped
+        btns = tk.Frame(box, bg="#ffffff")
+        btns.pack(side="bottom", fill="x", pady=(self._px(14), 0))
+
+        ttk.Button(btns, text=self._t("btn_cancel"), command=lambda: _choose("cancel")).pack(
+            side="right", padx=(self._px(8), 0)
+        )
+        tk.Button(
+            btns,
+            text=self._t("close_btn_minimize"),
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief="flat",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            command=lambda: _choose("minimize"),
+        ).pack(side="left", padx=(0, self._px(8)))
+
+        tk.Button(
+            btns,
+            text=self._t("close_btn_exit"),
+            bg="#dc2626",
+            fg="#ffffff",
+            activebackground="#b91c1c",
+            activeforeground="#ffffff",
+            relief="flat",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=14,
+            pady=6,
+            cursor="hand2",
+            command=lambda: _choose("exit"),
+        ).pack(side="left")
+
+        msg_lbl = tk.Label(
+            box,
+            text=self._t("close_dlg_msg"),
+            bg="#ffffff",
+            fg="#0f172a",
+            anchor="w",
+            justify="left",
+            wraplength=self._px(440),
+            font=("Microsoft YaHei UI", 9),
+        )
+        msg_lbl.pack(side="top", fill="x", pady=(0, self._px(12)))
+
+        chk = ttk.Checkbutton(box, text=self._t("close_dlg_remember"), variable=remember_var)
+        chk.pack(side="top", anchor="w")
+
+        dlg.update_idletasks()
+        req_w = max(self._px(480), box.winfo_reqwidth() + self._px(8))
+        req_h = max(self._px(185), box.winfo_reqheight() + self._px(8))
+        try:
+            rx = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - req_w) // 2)
+            ry = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - req_h) // 2)
+        except Exception:
+            rx, ry = 200, 200
+        dlg.geometry(f"{req_w}x{req_h}+{max(20, rx)}+{max(20, ry)}")
+        dlg.lift()
+        dlg.focus_force()
+
+    def quit_app(self) -> None:
+        if self._closing:
+            return
         self._closing = True
+        if self._close_dlg is not None and self._close_dlg.winfo_exists():
+            try:
+                self._close_dlg.destroy()
+            except Exception:
+                pass
+            self._close_dlg = None
+        if self.tray is not None:
+            self.tray.stop()
+            self.tray = None
         self.popup.close()
         self.daemon.stop()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _on_close(self) -> None:
+        self.quit_app()
 
     def run(self) -> None:
         self.root.mainloop()

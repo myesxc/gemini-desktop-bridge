@@ -256,22 +256,28 @@ def test_unified_daemon_single_process() -> None:
 
 
 def test_gui_smoke() -> None:
+    import os
     import tkinter as tk
     import gui_console
+    import tray_icon
 
     ws = ROOT / "test" / "gui_smoke_ws"
     shutil.rmtree(ws, ignore_errors=True)
     ws.mkdir(parents=True)
+    cfg_file = ws / "config.json"
 
     svc = daemon.BridgeDaemonService(
         cfg={"policy": "ask", "allowlist": ["echo", "git status"]},
+        config_path=cfg_file,
         test_workspace=str(ws),
         quiet=True,
     )
     root = tk.Tk()
     root.withdraw()
-    app = gui_console.BridgeConsoleWindow(svc, root=root, lang="zh")
+    app = gui_console.BridgeConsoleWindow(svc, root=root, lang="zh", enable_tray=(os.name == "nt"))
     app.refresh_all_views()
+    if os.name == "nt":
+        check(app.tray is not None and app.tray.is_running, "Win32 SystemTrayIcon started cleanly")
     check("Gemini Desktop Bridge" in root.title(), "GUI window title updated to Gemini Desktop Bridge")
     check("myesxc" in app.footer_author_lbl.cget("text"), "Footer displays GitHub author @myesxc")
     check(
@@ -338,9 +344,45 @@ def test_gui_smoke() -> None:
     app.engine.resolve_ticket(heavy_ticket.ticket_id, approved=False, scope="once")
     app.popup.close()
 
+    # Verify Close Confirmation Dialog, Remember preference persistence, Minimize-to-Tray & Restore
+    check(app.close_action == "ask", "Default close_action is 'ask'")
+    app._on_window_close_button()
+    check(app._close_dlg is not None and app._close_dlg.winfo_exists(), "Clicking X opens Close Confirmation Dialog")
+    check(app._close_remember_var is not None, "Close Confirmation Dialog exposes 'Remember my choice' checkbox")
+    app._close_dlg.destroy()
+    app._close_dlg = None
+
+    app.set_close_preference("minimize", persist=True)
+    saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    check(saved_cfg.get("close_action") == "minimize", "Remembered close_action persisted to config.json")
+    check("Minimize" in app.footer_close_pref_lbl.cget("text"), "Footer shows active remembered close action badge")
+
+    app._on_window_close_button()
+    check(app._in_tray and root.state() == "withdrawn", "With close_action=minimize, X minimizes directly to system tray")
+
+    # Verify approval popup STILL surfaces cleanly while main window is hidden in system tray
+    with app.engine._lock:
+        app.engine._pending_tickets[heavy_ticket.ticket_id] = heavy_ticket
+    app.popup.show_or_refresh()
+    check(
+        app.popup.win is not None and app.popup.win.winfo_exists() and app.popup.win.state() == "normal",
+        "Approval popup still pops up on desktop while main window is minimized to system tray",
+    )
+    app.engine.resolve_ticket(heavy_ticket.ticket_id, approved=False, scope="once")
+    app.popup.close()
+
+    app.restore_from_tray()
+    check(not app._in_tray, "restore_from_tray restores window from system tray")
+    app.reset_close_preference()
+    saved_cfg2 = json.loads(cfg_file.read_text(encoding="utf-8"))
+    check(saved_cfg2.get("close_action") == "ask", "reset_close_preference restores 'ask' in config.json")
+
+    tray_ref = app.tray
     root.update_idletasks()
     app._on_close()
-    print(f"[ok] Bilingual GUI (zh/en), footer & popup verified (console_min={min_w}x{min_h}, popup_min={p_min_w}x{p_min_h})")
+    if tray_ref is not None:
+        check(not tray_ref.is_running, "Win32 SystemTrayIcon stopped cleanly on exit")
+    print(f"[ok] Bilingual GUI, tray icon, close dialog & popup verified (console_min={min_w}x{min_h}, popup_min={p_min_w}x{p_min_h})")
 
 
 def test_gemini_connected_folders_resolution() -> None:

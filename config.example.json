@@ -2,6 +2,7 @@
   "tasks_root": "%USERPROFILE%\\.gemini\\tasks",
   "accounts": ["user1"],
   "policy": "ask",
+  "close_action": "ask",
   "approval_timeout_s": 300,
   "allowlist": ["echo", "cd", "where", "git status", "git diff", "git log"],
   "whitelist_rules": [
