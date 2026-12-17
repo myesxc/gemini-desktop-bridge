@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -280,9 +281,52 @@ def test_gui_smoke() -> None:
     app.sandbox_cmd_var.set('cmd /c "format D:"')
     app._run_sandbox_test()
     check("红线硬拦截" in app.sandbox_res_var.get(), "GUI sandbox tester accurately flags wrapped redline")
+
+    # Regression test: heavy-content approval popup must keep bottom buttons anchored & unclipped even at minsize
+    now_ts = time.time()
+    heavy_ticket = policy_engine.PendingApprovalTicket(
+        ticket_id="tk-popup-heavy",
+        source="shell",
+        workspace=str(ws),
+        session_id="c_a11851d76192c06b",
+        display_workspace=(
+            r"D:\gemini-webcodex\gemini-desktop-bridge ; D:\gemini-webcodex\mcp-test-lab ; "
+            r"D:\gemini-webcodex\another-long-project-folder ; D:\gemini-webcodex\extra-module"
+        ),
+        cwd=r"D:\gemini-webcodex\gemini-desktop-bridge",
+        tool="run_command",
+        command="cd /d D:\\project && " + " && ".join(f"echo step-{i}-long-command-segment" for i in range(12)),
+        redacted_command="cd /d D:\\project && " + " && ".join(f"echo step-{i}-long-command-segment" for i in range(12)),
+        high_risk=True,
+        risk_reasons=["包含文件/目录删除操作", "包含脚本动态执行特征", "跨多目录复合命令操作"],
+        proposal={"can_persist_prefix": True, "prefix": "git checkout", "reason": "包含复合管道/重定向/变量展开，需谨慎放行"},
+        created_at=now_ts,
+        expires_at=now_ts + 300.0,
+        escalation_note="🤖 代我审核转交人工 (ICOM): 命令包含多段复合操作及历史分支变更，虽在工作区内但影响较大，需人工确认。",
+    )
+    with app.engine._lock:
+        app.engine._pending_tickets[heavy_ticket.ticket_id] = heavy_ticket
+    app.popup.show_or_refresh()
+    pwin = app.popup.win
+    check(pwin is not None and pwin.winfo_exists(), "Approval popup window created")
+    check(app.popup._btns_frame.pack_info().get("side") == "bottom", "Approval popup buttons are bottom-anchored first")
+    p_min_w, p_min_h = pwin.minsize()
+    pwin.geometry(f"{p_min_w}x{p_min_h}+40+40")
+    pwin.update_idletasks()
+    btns_children = app.popup._btns_frame.winfo_children()
+    check(len(btns_children) == 4, "All 4 approval action buttons created")
+    btns_bottom = app.popup._btns_frame.winfo_y() + app.popup._btns_frame.winfo_height()
+    outer_h = app.popup._outer_frame.winfo_height()
+    check(
+        app.popup._btns_frame.winfo_height() >= 24 and btns_bottom <= outer_h + 2,
+        f"Approval buttons remain fully visible at popup minsize ({p_min_w}x{p_min_h}, btns_bottom={btns_bottom}, outer_h={outer_h})",
+    )
+    app.engine.resolve_ticket(heavy_ticket.ticket_id, approved=False, scope="once")
+    app.popup.close()
+
     root.update_idletasks()
     app._on_close()
-    print(f"[ok] GUI 6-tab console constructed (minsize={min_w}x{min_h}) and closed cleanly")
+    print(f"[ok] GUI 6-tab console & popup verified (console_min={min_w}x{min_h}, popup_min={p_min_w}x{p_min_h})")
 
 
 def test_gemini_connected_folders_resolution() -> None:

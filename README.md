@@ -1,74 +1,84 @@
-# gemini-desktop-bridge (Gemini Desktop Bridge)
+# Gemini Desktop Bridge (`gemini-desktop-bridge`)
 
-Gemini 桌面端统一本地伴生守护服务（**双协议 MCP 桥接 + 持久化 ConPTY 交互终端 + 四层安全审批控制台**）。
+**English** | [简体中文](README.zh-CN.md)
 
-由于 Gemini 桌面端会话未直接暴露无沙箱的本地终端与自定义 `stdio` / `Streamable HTTP` MCP 连接，但允许访问会话侧信道目录（`%USERPROFILE%\.gemini\tasks\<account>\c_<chatId>\workspace`），**Gemini Desktop Bridge** 通过单进程守护架构（`daemon.py` / 独立单文件 `GeminiDesktopBridge.exe`）同时驱动 `.mcp` 与 `.shell` 两条本地总线，并自动关联用户在 Gemini 桌面端为各会话选定的真实工作区目录。
+A unified local companion daemon for **Gemini Desktop** on Windows — providing **Dual-Transport MCP Bridging (`stdio` + `Streamable HTTP`)**, **Persistent Windows ConPTY Interactive Shell Sessions**, and a **4-Layer Command Security Console**.
 
-## 核心特性
+Because Gemini Desktop sessions do not natively expose unsandboxed local shell execution or custom `stdio` / `Streamable HTTP` MCP servers, **Gemini Desktop Bridge** turns Gemini's per-conversation workspace side-channel (`%USERPROFILE%\.gemini\tasks\<account>\c_<chatId>\workspace`) into a fast, single-process bidirectional bus (`.mcp` + `.shell`), while automatically binding each `c_*` conversation to the real project folders you connect in Gemini Desktop.
 
-### 1. 单进程双通道守护 (`daemon.py`)
+## Quick Start (How to Use)
 
-- **`.mcp` 结构化工具与双协议外部 MCP 总线**
-  - **内置工具**：`run_command`（单次命令）、`list_dir`、`read_file`、`echo`。
-  - **双协议 MCP 管理 (`mcp_manager.py`)**：同时支持本地 **`stdio`**（自动解析 Windows `.cmd`/`.exe` 可执行路径，支持 Keep-Alive 常驻连接池微秒级复用）与远端 **`Streamable HTTP`**（支持 `application/json`、`text/event-stream` SSE、`Mcp-Session-Id` 会话保持与 Bearer Token 鉴权）。
-  - **零往返工具投影**：已启用并探活的 MCP 工具列表自动注入 `.mcp/manifest.json` 的 `mcp_catalog` 字段，并支持 `mcp_list` / `mcp_call` 调用。
-- **`.shell` 持久化 ConPTY 伪交互终端 (`interactive_shell.py`)**
-  - 按需唤醒长生命周期 `cmd.exe`（内置 `pywinpty` 原生 Windows ConPTY 支持，无依赖环境自动回退标准管道），`cd` 与环境变量跨命令持久保持。
-  - 通信协议：`.shell/console.txt`（`[READY]` → `[RUNNING]` → `[END]` → `[READY]`）、`.shell/stdin`（交互输入）、`.shell/interrupt`（Ctrl-C 中断进程树）。
-- **真实 Gemini 选定工作区自动映射 (`workspace_resolver.py`)**
-  - 自动读取 `%LOCALAPPDATA%\Gemini\connected_folders.json` 中的 `byChat` 绑定关系：UI 界面清晰区分 **`c_*` 会话 ID** 与**真实选定工作区路径**（未绑定工作区的会话显示为空，不再把内部临时缓存目录误认作项目工作区），且终端默认 `cwd`、文件读写边界及 AI 代审上下文自动对齐用户选定的工作区。
+1. **Add the Gemini Skill**: Open the shared skill link and click **Add** to install it into your Gemini account:
+   [Add Gemini Desktop Bridge Skill](https://gemini.google.com/customize/skills/d/19CmJd470f1Ai2D3bAUUCBmeRXvaPj8wU?usp=sharing)
+2. **Launch the App**: Start `GeminiDesktopBridge.exe` (dependency-free standalone single-file executable) or run `start_daemon.bat` / `python daemon.py --replace`.
+3. **Switch to Task Mode & `@` the Skill**: In Gemini Desktop, switch your conversation to **Task Mode** and `@` mention the added skill in your message.
+4. **Ready to Use**: Gemini can now execute persistent local shell commands and call your configured MCP tools seamlessly under local security approval.
 
-### 2. 四层命令安全治理 (`policy_engine.py` + `auto_reviewer.py` + `gui_console.py`)
+## Core Features
 
-所有来自 `.shell`、`run_command` 以及设为 `ask` 级别的外部 `mcp_call` 统一经过四层防护：
+### 1. Single-Process Dual-Channel Daemon (`daemon.py`)
 
-1. **命令红线（最高优先级硬拦截）**
-   - 自动递归剥离包装器（`cmd /c`、`powershell -c / -EncodedCommand` Base64 解码、`bash -c`、`python -c`、`node -e`），还原 `cmd.exe` 的 `^` 混淆转义（如 `f^o^r^m^a^t`），并按引号感知切分 `& / && / || / ; / |` 复合命令。
-   - 内置 13 类高危破坏红线（`format`、`diskpart`、`bcdedit`、`mkfs`、`cipher /w`、`vssadmin/wbadmin delete`、`shutdown/reboot`、`reg delete/import/save`、盘符根或系统目录递归删除等），在任何策略（含 `allow_all` 与 AI 代审）下均不可绕过。
-2. **分段级命令白名单与本会话授权**
-   - 支持 `prefix`（令牌边界前缀）、`exact`（精确全文）、`regex`（正则）永久白名单及 `session`（本会话临时免审）。
-   - 复合命令 `A & B` 必须**每一段**均命中白名单且不含重定向（`>` / `<`）或命令替换才自动放行；内置宽泛解释器保护，禁止误将裸 `cmd`、`powershell`、`python`、`node` 存为通配前缀。
-3. **代我审核（AI Guardian Auto-Review）**
-   - 支持 `off`、`strict`（保守模式：仅 `low` 只读操作放行）、`balanced`（平衡模式：常规开发测试放行，高危或存疑转人工）与自定义偏好。
-   - 原生支持 **OpenAI 兼容接口**、**Anthropic Messages**、**Google Gemini** 三种协议，API Key 独立隔离于 `.auto_review_secret.json`。
-   - **代码级安全护栏**：凡命中静态高危特征或模型评定 `high` 风险，代码层强制降级转交人工图形弹窗；超时或异常一律安全回退人工弹窗。
-4. **高 DPI 自适应六页签控制台与置顶审批弹窗**
-   - 置顶审批卡片弹窗：支持 **允许一次 / 本会话允许 / 加入白名单 / 拒绝执行**。
-   - 六页签守护控制台（内置高 DPI 缩放感知与动态最低窗口宽度保护，防止控件挤压裁切）：**监控与会话**、**待审命令**、**命令红线**（含规则沙盘测试器）、**命令白名单**、**代我审核 (AI)**、**MCP 服务**（支持 Claude Desktop / Cursor `mcpServers` JSON 一键粘贴导入、密钥隔离存储 `.mcp_secrets.json` 及在线 Tool Inspector 试运行沙盘）。
+- **`.mcp` Structured Tool & Dual-Protocol MCP Bus**
+  - **Built-in Tools**: `run_command` (one-shot execution), `list_dir`, `read_file`, `echo`.
+  - **Dual-Transport MCP Manager (`mcp_manager.py`)**: Supports both local **`stdio`** servers (automatic Windows `.cmd`/`.exe` resolution + Keep-Alive persistent process pooling) and remote **`Streamable HTTP`** endpoints (`application/json` + `text/event-stream` SSE + `Mcp-Session-Id` tracking + Bearer Token auth).
+  - **Zero-Roundtrip Tool Projection**: Enabled and probed MCP tools are automatically projected into `.mcp/manifest.json` (`mcp_catalog`) and callable via `mcp_list` / `mcp_call`.
+- **`.shell` Persistent Windows ConPTY Interactive Terminal (`interactive_shell.py`)**
+  - On-demand persistent `cmd.exe` sessions backed by native Windows ConPTY (`pywinpty`, with automatic stdlib pipe fallback), preserving `cd` working directories and environment variables across commands.
+  - Side-channel files: `.shell/console.txt` (`[READY]` → `[RUNNING]` → `[END]` → `[READY]`), `.shell/stdin` (interactive prompt input), and `.shell/interrupt` (`Ctrl-C` process-tree interrupt).
+- **Real Gemini Connected Workspace Resolution (`workspace_resolver.py`)**
+  - Automatically reads `%LOCALAPPDATA%\Gemini\connected_folders.json` (`byChat`) so the UI clearly separates **`c_*` Session IDs** from **user-selected Gemini Workspace Paths** (displaying empty when no folder is connected rather than internal temp paths), and aligns default `cwd`, file access roots, and AI review context with your connected project folders.
 
-## 快速启动与单文件 EXE 打包
+### 2. Four-Layer Command Security Governance (`policy_engine.py` + `auto_reviewer.py` + `gui_console.py`)
 
-### 方式一：直接运行独立无依赖单文件 `GeminiDesktopBridge.exe`
+Every command from `.shell`, `run_command`, and `ask`-mode external `mcp_call` passes through four defense layers:
 
-打包后的 `GeminiDesktopBridge.exe` 已内嵌 Python 运行时、Tkinter 图形界面与 Windows ConPTY 原生组件，**目标机器无需安装 Python 或任何第三方库**，双击即可启动（同目录下自动读写 `config.json`）：
+1. **Hard Command Redlines (Highest-Priority Block)**
+   - Recursively peels command wrappers (`cmd /c`, `powershell -c / -EncodedCommand` Base64, `bash -c`, `python -c`, `node -e`), unescapes `cmd.exe` caret (`^`) obfuscation (e.g. `f^o^r^m^a^t`), and splits quote-aware compound segments (`&`, `&&`, `||`, `;`, `|`).
+   - Ships with 13 built-in destructive system redlines (`format`, `diskpart`, `bcdedit`, `mkfs`, `cipher /w`, `vssadmin/wbadmin delete`, `shutdown/reboot`, `reg delete/import/save`, recursive root/system deletions) plus custom GUI rules. **Unbypassable** even under `allow_all` or AI Auto-Review.
+2. **Segment-Verified Command Whitelist & Session Grants**
+   - Supports permanent `prefix` (token-boundary), `exact`, and `regex` rules plus temporary `session` grants.
+   - Compound commands (`A & B`) auto-pass **only** when every segment matches the whitelist with no shell redirections (`>` / `<`) or command substitutions; prevents broad interpreters (`cmd`, `powershell`, `python`, `node`) from being accidentally saved as wildcard prefixes.
+3. **AI Auto-Review ("Guardian Reviewer")**
+   - Modes: `off`, `strict` (auto-approves `low`-risk read-only checks only), and `balanced` (auto-approves routine `low`/`medium` dev/test commands, escalates high-risk or ambiguous commands) with custom user policy notes.
+   - Native stdlib support for **OpenAI-compatible**, **Anthropic Messages**, and **Google Gemini** APIs; API keys are isolated in `.auto_review_secret.json`.
+   - **Hard Code Guardrails**: Zero-tool single-turn JSON judgment with untrusted command isolation; any static high-risk trait or `high` model risk rating forcibly downgrades `approve` to `escalate` (human GUI popup); timeouts or errors always fail-safe to human popup.
+4. **High-DPI Adaptive 6-Tab Guardian Console & Topmost Approval Popup**
+   - Topmost bottom-right approval card (`Allow Once` / `Allow for Session` / `Add to Whitelist` / `Deny`) with bottom-anchored action buttons and dynamic minimum sizing so buttons never clip regardless of content length or window resizing.
+   - 6-tab management console with High-DPI scaling awareness: **Monitor & Sessions**, **Pending Queue**, **Command Redlines** (with interactive Sandbox Tester), **Command Whitelist**, **AI Auto-Review**, and **MCP Services** (with Claude Desktop / Cursor `mcpServers` JSON paste-import, `.mcp_secrets.json` credential isolation, and live Tool Inspector sandbox).
+
+## Installation & Standalone EXE Build
+
+### Option 1: Build or Run Standalone Single-File `GeminiDesktopBridge.exe`
+
+The compiled `GeminiDesktopBridge.exe` bundles Python, Tkinter GUI, and Windows ConPTY native binaries into a single dependency-free executable:
 
 ```cmd
-:: 一键编译生成独立单文件 EXE（输出至 dist\GeminiDesktopBridge.exe 并同步复制到根目录）
+:: Build standalone single-file EXE (outputs to dist\GeminiDesktopBridge.exe and copies to root)
 build_exe.bat
 ```
 
-### 方式二：从 Python 源码启动（Python 3.10+）
+### Option 2: Run from Python Source (Python 3.10+)
 
-核心功能与 GUI 仅依赖 Python 标准库；在 Windows 上推荐安装可选的 `pywinpty` 以启用原生 ConPTY：
+Core modules and GUI use only the Python standard library; optional `pywinpty` enables native Windows ConPTY:
 
 ```cmd
 pip install -r requirements.txt
 if not exist config.json copy config.example.json config.json
 
-:: 启动守护服务（若同目录已存在 GeminiDesktopBridge.exe 则优先启动 EXE，否则使用 pythonw 启动）
+:: Launch daemon (automatically prefers GeminiDesktopBridge.exe if present, else pythonw)
 start_daemon.bat
 
-:: 或使用命令行直接运行源码
+:: Or run directly from Python source
 python daemon.py --replace
 
-:: 无界面后台模式 / 仅初始化协议文件
+:: Headless console mode / one-shot protocol seeding
 python daemon.py --no-gui --replace
 python daemon.py --seed --once
 ```
 
-## 自动化测试
+## Automated Tests
 
-四套自包含测试均在独立临时目录中运行，不会影响真实的 `%USERPROFILE%\.gemini` 会话：
+All four self-contained test suites use isolated temporary directories and never touch real `%USERPROFILE%\.gemini` sessions:
 
 ```cmd
 python -m py_compile workspace_resolver.py mcp_manager.py policy_engine.py auto_reviewer.py gui_console.py daemon.py bridge.py interactive_shell.py build_exe.py
@@ -78,27 +88,25 @@ python test_daemon_policy.py
 python test_mcp_gui.py
 ```
 
-## 目录结构
+## Project Structure
 
 ```text
 gemini-desktop-bridge/
-  daemon.py               # 单进程统一守护服务入口（MCP + ConPTY + GUI）
-  gui_console.py          # 高 DPI 自适应 Tkinter 六页签控制台与置顶安全审批弹窗
-  workspace_resolver.py   # 读取 Gemini connected_folders.json 映射 c_* 会话与真实选定工作区
-  mcp_manager.py          # 双协议 MCP 管理器（stdio 常驻连接池 + Streamable HTTP + 密钥隔离 + JSON 导入）
-  policy_engine.py        # 命令拆壳解析、命令红线、分段白名单与审批工单队列
-  auto_reviewer.py        # 多协议 AI「代我审核」引擎与安全护栏
-  bridge.py               # .mcp 文件总线执行器与动态 mcp_catalog 投影
-  interactive_shell.py    # .shell 持久化 ConPTY 终端引擎
-  mcp_stdio_client.py     # 纯标准库单次 stdio MCP 客户端
-  build_exe.py            # 纯标准库多尺寸图标生成与 PyInstaller 单文件 EXE 打包器
-  build_exe.bat           # Windows 一键生成无依赖单文件 GeminiDesktopBridge.exe
-  start_daemon.bat        # Windows 一键启动脚本（自动接管替换旧进程）
-  config.example.json     # 配置模板（不含个人路径与敏感凭据）
-  requirements.txt        # 可选运行时依赖清单（pywinpty）
-  LICENSE                 # MIT 开源许可证
-  test_roundtrip.py       # .mcp 往返测试
-  test_interactive.py     # .shell ConPTY 持久化与滚屏无换行回归测试
-  test_daemon_policy.py   # 统一守护、工作区解析、红线防绕过、白名单、AI 代审与 GUI 尺寸测试
-  test_mcp_gui.py         # 自包含 MCP 双协议、常驻复用、密钥隔离、导入与第 6 页签 GUI 测试
+  daemon.py               # Unified single-process daemon entry (MCP + ConPTY + GUI)
+  gui_console.py          # High-DPI adaptive 6-tab Tkinter console & topmost approval popup
+  workspace_resolver.py   # Maps c_* sessions to real folders in Gemini connected_folders.json
+  mcp_manager.py          # Dual-transport MCP manager (stdio Keep-Alive + Streamable HTTP + secrets)
+  policy_engine.py        # Wrapper peeling, hard redlines, segment whitelist & ticket queue
+  auto_reviewer.py        # Multi-protocol AI Guardian Auto-Review & fail-safe guardrails
+  bridge.py               # .mcp file side-channel executor & dynamic mcp_catalog projection
+  interactive_shell.py    # .shell persistent ConPTY terminal engine
+  mcp_stdio_client.py     # Pure-stdlib one-shot stdio MCP client
+  build_exe.py            # Pure-stdlib multi-size .ico generator & PyInstaller single-EXE builder
+  build_exe.bat           # One-click Windows standalone EXE build script
+  start_daemon.bat        # One-click Windows launcher with automatic old-process takeover
+  config.example.json     # Sanitized configuration template
+  requirements.txt        # Optional runtime dependencies (pywinpty)
+  README.md               # English documentation (default)
+  README.zh-CN.md         # Simplified Chinese documentation
+  LICENSE                 # MIT License
 ```

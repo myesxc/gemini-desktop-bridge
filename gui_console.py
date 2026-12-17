@@ -150,6 +150,25 @@ class ApprovalPopupWindow:
     def _px(self, val: int) -> int:
         return int(round(val * get_dpi_scale(self.root)))
 
+    @staticmethod
+    def _compact_text(text: str, limit: int) -> str:
+        s = " ".join(text.split())
+        if len(s) <= limit:
+            return s
+        return s[: max(20, limit - 12)].rstrip() + " ..."
+
+    def _compact_workspace(self, raw_ws: str) -> str:
+        if not raw_ws:
+            return "(未选定工作区)"
+        parts = [p.strip() for p in raw_ws.split(";") if p.strip()]
+        if len(parts) <= 2 and len(raw_ws) <= 170:
+            return " ; ".join(parts)
+        head_two = " ; ".join(parts[:2])
+        if len(head_two) > 150:
+            head_two = head_two[:147] + "..."
+        extra = len(parts) - 2
+        return f"{head_two} (共 {len(parts)} 个目录)" if extra > 0 else head_two
+
     def show_or_refresh(self) -> None:
         tickets = self.engine.get_pending_tickets()
         if not tickets:
@@ -180,18 +199,6 @@ class ApprovalPopupWindow:
         win.configure(bg="#0f172a")
         win.protocol("WM_DELETE_WINDOW", lambda: self._decide(head.ticket_id, False, "once"))
 
-        sw = win.winfo_screenwidth()
-        sh = win.winfo_screenheight()
-        min_w = min(sw - 40, self._px(540))
-        min_h = min(sh - 80, self._px(395))
-        width = min(sw - 40, max(min_w, self._px(580)))
-        height = min(sh - 80, max(min_h, self._px(430)))
-        win.minsize(min_w, min_h)
-
-        x = max(20, sw - width - self._px(28))
-        y = max(20, sh - height - self._px(72))
-        win.geometry(f"{width}x{height}+{x}+{y}")
-
         if winsound is not None:
             try:
                 winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
@@ -200,126 +207,13 @@ class ApprovalPopupWindow:
 
         outer = tk.Frame(win, bg="#0f172a", padx=self._px(16), pady=self._px(14))
         outer.pack(fill="both", expand=True)
+        self._outer_frame = outer
 
-        # Header row
-        hdr = tk.Frame(outer, bg="#0f172a")
-        hdr.pack(fill="x", pady=(0, self._px(8)))
-
-        src_label = (
-            "交互终端 (.shell)"
-            if head.source == "shell"
-            else ("外部 MCP 调用 (.mcp)" if head.tool == "mcp_call" else "MCP 内置工具 (.mcp)")
-        )
-        badge_bg = "#dc2626" if head.high_risk else "#2563eb"
-        tk.Label(
-            hdr,
-            text=f" 待审批 1/{total} · {src_label} ",
-            bg=badge_bg,
-            fg="#ffffff",
-            font=("Microsoft YaHei UI", 9, "bold"),
-            padx=8,
-            pady=3,
-        ).pack(side="left")
-
-        self._countdown_lbl = tk.Label(
-            hdr,
-            text="",
-            bg="#0f172a",
-            fg="#94a3b8",
-            font=("Microsoft YaHei UI", 9),
-        )
-        self._countdown_lbl.pack(side="right")
-
-        # High-risk banner
-        if head.high_risk:
-            reasons = "；".join(head.risk_reasons) if head.risk_reasons else "包含敏感或高风险操作特征"
-            hr_lbl = tk.Label(
-                outer,
-                text=f"⚠ 高危预警：{reasons}",
-                bg="#450a0a",
-                fg="#fca5a5",
-                anchor="w",
-                justify="left",
-                wraplength=width - self._px(48),
-                font=("Microsoft YaHei UI", 9, "bold"),
-                padx=10,
-                pady=6,
-            )
-            hr_lbl.pack(fill="x", pady=(0, self._px(6)))
-            bind_auto_wrap(hr_lbl, pad=20)
-
-        # AI Auto-Review escalation note
-        if head.escalation_note:
-            esc_lbl = tk.Label(
-                outer,
-                text=head.escalation_note,
-                bg="#172554",
-                fg="#93c5fd",
-                anchor="w",
-                justify="left",
-                wraplength=width - self._px(48),
-                font=("Microsoft YaHei UI", 9),
-                padx=10,
-                pady=6,
-            )
-            esc_lbl.pack(fill="x", pady=(0, self._px(6)))
-            bind_auto_wrap(esc_lbl, pad=20)
-
-        # Session ID & Configured Workspace info
-        ws_text = head.display_workspace if head.display_workspace else "(未选定工作区)"
-        ws_line = f"会话 ID: {head.session_id}   |   工作区: {ws_text}"
-        ws_lbl = tk.Label(
-            outer,
-            text=ws_line,
-            bg="#0f172a",
-            fg="#cbd5e1",
-            anchor="w",
-            wraplength=width - self._px(48),
-            justify="left",
-            font=("Consolas", 9),
-        )
-        ws_lbl.pack(fill="x", pady=(0, self._px(6)))
-        bind_auto_wrap(ws_lbl, pad=16)
-
-        # Command box
-        cmd_frame = tk.Frame(outer, bg="#020617", highlightbackground="#334155", highlightthickness=1)
-        cmd_frame.pack(fill="both", expand=True, pady=(0, self._px(6)))
-        cmd_txt = tk.Text(
-            cmd_frame,
-            height=5,
-            bg="#020617",
-            fg="#f8fafc",
-            insertbackground="#ffffff",
-            font=("Consolas", 10),
-            wrap="word",
-            relief="flat",
-            padx=10,
-            pady=8,
-        )
-        cmd_txt.insert("1.0", head.redacted_command)
-        cmd_txt.configure(state="disabled")
-        cmd_scroll = ttk.Scrollbar(cmd_frame, orient="vertical", command=cmd_txt.yview)
-        cmd_txt.configure(yscrollcommand=cmd_scroll.set)
-        cmd_scroll.pack(side="right", fill="y")
-        cmd_txt.pack(side="left", fill="both", expand=True)
-
-        # Proposal hint
-        prop_reason = head.proposal.get("reason", "")
-        prop_lbl = tk.Label(
-            outer,
-            text=f"规则提示: {prop_reason}",
-            bg="#0f172a",
-            fg="#94a3b8",
-            anchor="w",
-            wraplength=width - self._px(48),
-            font=("Microsoft YaHei UI", 8),
-        )
-        prop_lbl.pack(fill="x", pady=(0, self._px(10)))
-        bind_auto_wrap(prop_lbl, pad=16)
-
-        # Buttons row (pack right-aligned Deny FIRST so it can never be clipped)
+        # 1. Pack BOTTOM action buttons FIRST (side="bottom") so Tkinter ALWAYS reserves
+        #    button space before any banner or command text, making button clipping impossible.
         btns = tk.Frame(outer, bg="#0f172a")
-        btns.pack(fill="x")
+        btns.pack(side="bottom", fill="x", pady=(self._px(6), 0))
+        self._btns_frame = btns
 
         tk.Button(
             btns,
@@ -334,7 +228,7 @@ class ApprovalPopupWindow:
             pady=6,
             cursor="hand2",
             command=lambda: self._decide(head.ticket_id, False, "once"),
-        ).pack(side="right")
+        ).pack(side="right", padx=(self._px(8), 0))
 
         tk.Button(
             btns,
@@ -349,7 +243,7 @@ class ApprovalPopupWindow:
             pady=6,
             cursor="hand2",
             command=lambda: self._decide(head.ticket_id, True, "once"),
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, self._px(8)))
 
         tk.Button(
             btns,
@@ -364,7 +258,7 @@ class ApprovalPopupWindow:
             pady=6,
             cursor="hand2",
             command=lambda: self._decide(head.ticket_id, True, "session"),
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="left", padx=(0, self._px(8)))
 
         if head.proposal.get("can_persist_prefix") and head.proposal.get("prefix"):
             p_str = head.proposal["prefix"]
@@ -382,7 +276,7 @@ class ApprovalPopupWindow:
                 pady=6,
                 cursor="hand2",
                 command=lambda: self._decide(head.ticket_id, True, "always_prefix"),
-            ).pack(side="left", padx=(0, 8))
+            ).pack(side="left", padx=(0, self._px(8)))
         elif head.proposal.get("can_persist_exact"):
             tk.Button(
                 btns,
@@ -397,9 +291,161 @@ class ApprovalPopupWindow:
                 pady=6,
                 cursor="hand2",
                 command=lambda: self._decide(head.ticket_id, True, "always_exact"),
-            ).pack(side="left", padx=(0, 8))
+            ).pack(side="left", padx=(0, self._px(8)))
 
+        # 2. Pack proposal hint right above the bottom buttons
+        wrap_labels: List[tk.Label] = []
+        init_wrap = self._px(540)
+        prop_reason = self._compact_text(str(head.proposal.get("reason", "")), 160)
+        prop_lbl = tk.Label(
+            outer,
+            text=f"规则提示: {prop_reason}",
+            bg="#0f172a",
+            fg="#94a3b8",
+            anchor="w",
+            justify="left",
+            wraplength=init_wrap,
+            font=("Microsoft YaHei UI", 8),
+        )
+        prop_lbl.pack(side="bottom", fill="x", pady=(self._px(4), self._px(4)))
+        bind_auto_wrap(prop_lbl, pad=16)
+        wrap_labels.append(prop_lbl)
+
+        # 3. Header row at the top (pack right-aligned countdown FIRST so badge & timer never overlap)
+        hdr = tk.Frame(outer, bg="#0f172a")
+        hdr.pack(side="top", fill="x", pady=(0, self._px(8)))
+        self._hdr_frame = hdr
+
+        self._countdown_lbl = tk.Label(
+            hdr,
+            text="",
+            bg="#0f172a",
+            fg="#94a3b8",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self._countdown_lbl.pack(side="right", padx=(self._px(10), 0))
         self._update_countdown(head, total)
+
+        src_label = (
+            "交互终端 (.shell)"
+            if head.source == "shell"
+            else ("外部 MCP 调用 (.mcp)" if head.tool == "mcp_call" else "MCP 内置工具 (.mcp)")
+        )
+        badge_bg = "#dc2626" if head.high_risk else "#2563eb"
+        tk.Label(
+            hdr,
+            text=f" 待审批 1/{total} · {src_label} ",
+            bg=badge_bg,
+            fg="#ffffff",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            padx=8,
+            pady=3,
+        ).pack(side="left")
+
+        # 4. High-risk banner (compact & auto-wrapped)
+        if head.high_risk:
+            raw_reasons = "；".join(head.risk_reasons) if head.risk_reasons else "包含敏感或高风险操作特征"
+            reasons = self._compact_text(raw_reasons, 180)
+            hr_lbl = tk.Label(
+                outer,
+                text=f"⚠ 高危预警：{reasons}",
+                bg="#450a0a",
+                fg="#fca5a5",
+                anchor="w",
+                justify="left",
+                wraplength=init_wrap,
+                font=("Microsoft YaHei UI", 9, "bold"),
+                padx=10,
+                pady=5,
+            )
+            hr_lbl.pack(side="top", fill="x", pady=(0, self._px(6)))
+            bind_auto_wrap(hr_lbl, pad=20)
+            wrap_labels.append(hr_lbl)
+
+        # 5. AI Auto-Review escalation note (compact & auto-wrapped)
+        if head.escalation_note:
+            esc_text = self._compact_text(head.escalation_note, 220)
+            esc_lbl = tk.Label(
+                outer,
+                text=esc_text,
+                bg="#172554",
+                fg="#93c5fd",
+                anchor="w",
+                justify="left",
+                wraplength=init_wrap,
+                font=("Microsoft YaHei UI", 9),
+                padx=10,
+                pady=5,
+            )
+            esc_lbl.pack(side="top", fill="x", pady=(0, self._px(6)))
+            bind_auto_wrap(esc_lbl, pad=20)
+            wrap_labels.append(esc_lbl)
+
+        # 6. Session ID & Configured Workspace info
+        ws_text = self._compact_workspace(head.display_workspace)
+        ws_line = f"会话 ID: {head.session_id}   |   工作区: {ws_text}"
+        ws_lbl = tk.Label(
+            outer,
+            text=ws_line,
+            bg="#0f172a",
+            fg="#cbd5e1",
+            anchor="w",
+            wraplength=init_wrap,
+            justify="left",
+            font=("Consolas", 9),
+        )
+        ws_lbl.pack(side="top", fill="x", pady=(0, self._px(6)))
+        bind_auto_wrap(ws_lbl, pad=16)
+        wrap_labels.append(ws_lbl)
+
+        # 7. Scrollable command box packed LAST with expand=True (min 3 lines, grows to fill height)
+        cmd_frame = tk.Frame(outer, bg="#020617", highlightbackground="#334155", highlightthickness=1)
+        cmd_frame.pack(side="top", fill="both", expand=True, pady=(0, self._px(4)))
+        cmd_txt = tk.Text(
+            cmd_frame,
+            height=3,
+            bg="#020617",
+            fg="#f8fafc",
+            insertbackground="#ffffff",
+            font=("Consolas", 10),
+            wrap="word",
+            relief="flat",
+            padx=10,
+            pady=8,
+        )
+        detail_body = head.redacted_command
+        if head.display_workspace and head.display_workspace.count(";") >= 2:
+            detail_body += f"\n\n# 完整工作区路径:\n# {head.display_workspace}"
+        cmd_txt.insert("1.0", detail_body)
+        cmd_txt.configure(state="disabled")
+        cmd_scroll = ttk.Scrollbar(cmd_frame, orient="vertical", command=cmd_txt.yview)
+        cmd_txt.configure(yscrollcommand=cmd_scroll.set)
+        cmd_scroll.pack(side="right", fill="y")
+        cmd_txt.pack(side="left", fill="both", expand=True)
+
+        # 8. Measure exact required dimensions AFTER populating widgets & enforce dynamic minsize
+        win.update_idletasks()
+        sw = max(1024, win.winfo_screenwidth())
+        sh = max(720, win.winfo_screenheight())
+
+        btns_req_w = btns.winfo_reqwidth() + self._px(44)
+        hdr_req_w = hdr.winfo_reqwidth() + self._px(44)
+        min_w = min(max(480, sw - 40), max(self._px(540), btns_req_w, hdr_req_w))
+
+        inner_wrap = max(240, min_w - self._px(48))
+        for lbl in wrap_labels:
+            lbl.configure(wraplength=inner_wrap)
+        win.update_idletasks()
+
+        req_h = outer.winfo_reqheight()
+        min_h = min(max(320, sh - self._px(80)), max(self._px(350), req_h))
+        win.minsize(min_w, min_h)
+
+        width = min(sw - 40, max(min_w, self._px(600)))
+        height = min(sh - self._px(80), max(min_h + self._px(64), self._px(450)))
+        x = max(20, sw - width - self._px(28))
+        y = max(20, sh - height - self._px(72))
+        win.geometry(f"{width}x{height}+{x}+{y}")
 
     def _update_countdown(self, ticket: policy_engine.PendingApprovalTicket, total: int) -> None:
         if self._countdown_lbl is not None and self._countdown_lbl.winfo_exists():
