@@ -1,0 +1,21 @@
+# Local runtime config & secrets
+config.json
+.auto_review_secret.json
+.mcp_secrets.json
+.daemon.pid
+
+# Standalone EXE packaging artifacts
+build/
+dist/
+*.spec
+*.exe
+
+# Python bytecode & temp files
+__pycache__/
+*.py[cod]
+*.tmp
+*.tmp-*
+*.log
+
+# Throwaway test workspaces
+test/

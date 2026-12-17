@@ -1,0 +1,27 @@
+{
+  "tasks_root": "%USERPROFILE%\\.gemini\\tasks",
+  "accounts": ["user1"],
+  "policy": "ask",
+  "approval_timeout_s": 300,
+  "allowlist": ["echo", "cd", "where", "git status", "git diff", "git log"],
+  "whitelist_rules": [
+    { "id": "wl-echo", "kind": "prefix", "pattern": "echo", "enabled": true, "note": "只读回显" },
+    { "id": "wl-cd", "kind": "prefix", "pattern": "cd", "enabled": true, "note": "切换/查看目录" },
+    { "id": "wl-where", "kind": "prefix", "pattern": "where", "enabled": true, "note": "查找可执行路径" },
+    { "id": "wl-git-status", "kind": "prefix", "pattern": "git status", "enabled": true, "note": "Git 状态" },
+    { "id": "wl-git-diff", "kind": "prefix", "pattern": "git diff", "enabled": true, "note": "Git 差异" },
+    { "id": "wl-git-log", "kind": "prefix", "pattern": "git log", "enabled": true, "note": "Git 历史" }
+  ],
+  "redlines": [],
+  "disabled_builtin_redlines": [],
+  "auto_review": {
+    "mode": "off",
+    "provider": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "model": "gpt-4o-mini",
+    "timeout_s": 15,
+    "custom_policy": ""
+  },
+  "extra_roots": [],
+  "mcp_servers": {}
+}
