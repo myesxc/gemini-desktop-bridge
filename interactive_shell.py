@@ -995,8 +995,13 @@ def iter_workspaces(args) -> list:
 
 
 def build_approver(args) -> bridge.Approver:
-    here = bridge.get_app_dir()
-    config_path = Path(args.config) if args.config else here / "config.json"
+    if args.config:
+        config_path = Path(args.config).expanduser().resolve()
+        data_dir = config_path.parent
+        data_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        data_dir = bridge.ensure_data_dir()
+        config_path = data_dir / "config.json"
     cfg = bridge.load_config(config_path)
     merged = {"policy": "ask", "allowlist": [], "extra_roots": []}
     merged.update(cfg)
@@ -1007,7 +1012,14 @@ def build_approver(args) -> bridge.Approver:
     if args.extra_root:
         merged["extra_roots"] = list(args.extra_root) + list(merged.get("extra_roots", []))
     has_tty = bool(sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
-    return bridge.Approver(merged, config_path=config_path, interactive_cli_fallback=has_tty)
+    import audit_logger
+
+    audit_log = audit_logger.AuditLogger(
+        data_dir=data_dir,
+        retention_days=merged.get("audit_retention_days", audit_logger.DEFAULT_RETENTION_DAYS),
+        log_fn=log,
+    )
+    return bridge.Approver(merged, config_path=config_path, interactive_cli_fallback=has_tty, audit_log=audit_log)
 
 
 def main() -> int:

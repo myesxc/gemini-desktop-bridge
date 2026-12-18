@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -39,15 +40,18 @@ import time
 import uuid
 from pathlib import Path
 
+import audit_logger
 import auto_reviewer
 import mcp_manager
 import mcp_stdio_client
 import policy_engine
 import workspace_resolver
 
-BRIDGE_VERSION = "0.4.0"
+BRIDGE_VERSION = "0.5.0"
 APP_NAME = "gemini-desktop-bridge"
 APP_TITLE = "Gemini Desktop Bridge"
+DATA_DIR_NAME = ".gemini-desktop-bridge"
+LEGACY_CONFIG_FILES = ("config.json", ".auto_review_secret.json", ".mcp_secrets.json")
 REQ_REL = Path(".mcp") / "req"
 RES_REL = Path(".mcp") / "res"
 MANIFEST_REL = Path(".mcp") / "manifest.json"
@@ -63,6 +67,41 @@ def get_app_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
+
+
+def get_data_dir(override: Path | str | None = None) -> Path:
+    """Return user data/config/log directory (`%USERPROFILE%\\.gemini-desktop-bridge`)."""
+    if override:
+        return Path(os.path.expandvars(str(override))).expanduser().resolve()
+    env_dir = os.environ.get("GDB_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(os.path.expandvars(env_dir)).expanduser().resolve()
+    return (Path.home() / DATA_DIR_NAME).resolve()
+
+
+def ensure_data_dir(
+    data_dir: Path | str | None = None,
+    migrate_from: Path | None = None,
+    log_fn=None,
+) -> Path:
+    """Ensure user data directory exists and migrate legacy config/secret files once."""
+    target = get_data_dir(data_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "logs").mkdir(parents=True, exist_ok=True)
+
+    src_dir = (migrate_from or get_app_dir()).resolve()
+    if src_dir != target and src_dir.is_dir():
+        for fname in LEGACY_CONFIG_FILES:
+            src = src_dir / fname
+            dst = target / fname
+            if src.is_file() and not dst.exists():
+                try:
+                    shutil.copy2(src, dst)
+                    if log_fn:
+                        log_fn(f"[config] migrated legacy {fname} -> {dst}")
+                except OSError:
+                    pass
+    return target
 
 
 def log(msg: str) -> None:
@@ -545,7 +584,7 @@ def dispatch(
         approval_mode = (
             mcp_mgr.get_server_approval_mode(srv_name)
             if mcp_mgr is not None
-            else str(((cfg.get("mcp_servers") or {}).get(srv_name) or {}).get("approval", "trusted"))
+            else str(((cfg.get("mcp_servers") or {}).get(srv_name) or {}).get("approval", "ask"))
         )
         if approval_mode == "ask" and hasattr(approver, "approve_with_detail"):
             args_compact = json.dumps(params.get("arguments") or {}, ensure_ascii=False)
@@ -589,10 +628,17 @@ def _log_result(req_id: str, payload: dict) -> None:
 class Approver(policy_engine.PolicyEngine):
     """Backward-compatible wrapper around PolicyEngine + AutoReviewer."""
 
-    def __init__(self, cfg: dict, config_path: Path | None = None, interactive_cli_fallback: bool = True):
+    def __init__(
+        self,
+        cfg: dict,
+        config_path: Path | None = None,
+        interactive_cli_fallback: bool = True,
+        audit_log: audit_logger.AuditLogger | None = None,
+    ):
+        data_dir = config_path.parent if config_path else get_data_dir()
         reviewer = auto_reviewer.AutoReviewer(
             cfg.get("auto_review") if isinstance(cfg.get("auto_review"), dict) else None,
-            secret_dir=config_path.parent if config_path else get_app_dir(),
+            secret_dir=data_dir,
         )
         super().__init__(
             cfg,
@@ -600,6 +646,7 @@ class Approver(policy_engine.PolicyEngine):
             auto_reviewer=reviewer,
             interactive_cli_fallback=interactive_cli_fallback,
             log_fn=log,
+            audit_logger=audit_log,
         )
 
 
@@ -617,15 +664,60 @@ def claim_processed(workspace: Path, req_id: str, working: set) -> None:
         fh.write(req_id + "\n")
 
 
+def _record_mcp_bus_audit(
+    audit_log: audit_logger.AuditLogger | None,
+    workspace: Path,
+    req_id: str,
+    req: dict | None,
+    payload: dict,
+    approver: Any = None,
+) -> None:
+    if audit_log is None:
+        return
+    tool = (req.get("tool") if isinstance(req, dict) else None) or payload.get("tool") or ""
+    if tool == "run_command":
+        return
+    params = req.get("params") if isinstance(req, dict) and isinstance(req.get("params"), dict) else {}
+    sess_id, _ = workspace_resolver.extract_session_info(workspace)
+    resolver = getattr(approver, "ws_resolver", workspace_resolver.DEFAULT_RESOLVER)
+    disp_ws = resolver.format_display_workspace(workspace) if hasattr(resolver, "format_display_workspace") else str(workspace)
+    server = str(params.get("server") or "")
+    mcp_tool = str(params.get("name") or "") if tool == "mcp_call" else tool
+    arguments = params.get("arguments") if tool == "mcp_call" else params
+    stage = "trusted"
+    res_obj = payload.get("result")
+    if isinstance(res_obj, dict) and res_obj.get("stage"):
+        stage = str(res_obj.get("stage"))
+    elif not payload.get("ok"):
+        stage = "error"
+    audit_log.log_mcp(
+        session_id=sess_id,
+        workspace=disp_ws,
+        request_id=req_id,
+        tool=str(tool),
+        server=server,
+        mcp_tool=mcp_tool,
+        arguments=arguments,
+        ok=bool(payload.get("ok")),
+        stage=stage,
+        elapsed_ms=int(payload.get("elapsed_ms") or 0),
+        error=payload.get("error"),
+        result=res_obj,
+        source="bus",
+    )
+
+
 def process_request(
     workspace: Path,
     req_path: Path,
     cfg: dict,
     approver: Approver,
     mcp_mgr: mcp_manager.McpManager | None = None,
+    audit_log: audit_logger.AuditLogger | None = None,
 ) -> None:
     req_id = req_path.stem
     req = None
+    started = time.perf_counter()
     try:
         req = read_json(req_path)
         if not isinstance(req, dict):
@@ -645,11 +737,13 @@ def process_request(
             "ok": False,
             "error": "%s: %s" % (type(exc).__name__, exc),
             "result": None,
-            "elapsed_ms": 0,
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
             "finished_at": now_iso(),
         }
     write_json_atomic(workspace / RES_REL / (req_id + ".json"), payload)
     _log_result(req_id, payload)
+    eff_audit = audit_log if audit_log is not None else getattr(approver, "audit_logger", None)
+    _record_mcp_bus_audit(eff_audit, workspace, req_id, req, payload, approver=approver)
 
 
 def process_workspace(
@@ -660,6 +754,7 @@ def process_workspace(
     async_dispatch: bool = False,
     working_lock: threading.Lock | None = None,
     mcp_mgr: mcp_manager.McpManager | None = None,
+    audit_log: audit_logger.AuditLogger | None = None,
 ) -> int:
     ensure_mcp_dirs(workspace)
     req_dir = workspace / REQ_REL
@@ -681,11 +776,11 @@ def process_workspace(
         if async_dispatch:
             threading.Thread(
                 target=process_request,
-                args=(workspace, req_path, cfg, approver, mcp_mgr),
+                args=(workspace, req_path, cfg, approver, mcp_mgr, audit_log),
                 daemon=True,
             ).start()
         else:
-            process_request(workspace, req_path, cfg, approver, mcp_mgr=mcp_mgr)
+            process_request(workspace, req_path, cfg, approver, mcp_mgr=mcp_mgr, audit_log=audit_log)
         handled += 1
     return handled
 
@@ -737,8 +832,13 @@ def main() -> int:
     global _QUIET
     args = build_parser().parse_args()
     _QUIET = args.quiet
-    here = get_app_dir()
-    config_path = Path(args.config) if args.config else here / "config.json"
+    if args.config:
+        config_path = Path(args.config).expanduser().resolve()
+        data_dir = config_path.parent
+        data_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        data_dir = ensure_data_dir(log_fn=log)
+        config_path = data_dir / "config.json"
     cfg = load_config(config_path)
 
     defaults = {
@@ -762,7 +862,12 @@ def main() -> int:
         merged["tasks_root"] = args.tasks_root  # discovery skipped anyway
 
     has_tty = bool(sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
-    approver = Approver(merged, config_path=config_path, interactive_cli_fallback=has_tty)
+    audit_log = audit_logger.AuditLogger(
+        data_dir=data_dir,
+        retention_days=merged.get("audit_retention_days", audit_logger.DEFAULT_RETENTION_DAYS),
+        log_fn=log,
+    )
+    approver = Approver(merged, config_path=config_path, interactive_cli_fallback=has_tty, audit_log=audit_log)
     watch_seed = not args.no_watch_seed
     test_ws = args.test_workspace or None
 

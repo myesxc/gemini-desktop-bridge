@@ -42,11 +42,14 @@ Every command from `.shell`, `run_command`, and `ask`-mode external `mcp_call` p
    - Modes: `off`, `strict` (auto-approves `low`-risk read-only checks only), and `balanced` (auto-approves routine `low`/`medium` dev/test commands, escalates high-risk or ambiguous commands) with custom user policy notes.
    - Native stdlib support for **OpenAI-compatible**, **Anthropic Messages**, and **Google Gemini** APIs; API keys are isolated in `.auto_review_secret.json`.
    - **Hard Code Guardrails**: Zero-tool single-turn JSON judgment with untrusted command isolation; any static high-risk trait or `high` model risk rating forcibly downgrades `approve` to `escalate` (human GUI popup); timeouts or errors always fail-safe to human popup.
-4. **Bilingual High-DPI 6-Tab Guardian Console, System Tray & Topmost Approval Popup**
+4. **Daily Command & MCP Audit Logs + User-Home Storage (`audit_logger.py`)**
+   - **Unified User-Home Data Directory**: Stores all configuration (`config.json`), isolated secrets (`.auto_review_secret.json`, `.mcp_secrets.json`), and daily audit logs in `%USERPROFILE%\.gemini-desktop-bridge` (right beside `%USERPROFILE%\.gemini`), automatically migrating legacy config files from the app folder on first run.
+   - **Daily Rotation & 180-Day Retention**: Records every command decision/execution (`logs/commands/YYYY-MM-DD.jsonl`) and MCP request/tool call (`logs/mcp/YYYY-MM-DD.jsonl`) in structured JSONL with automatic secret redaction and automatic cleanup capped at **180 days (half a year)**.
+5. **Bilingual High-DPI 7-Tab Guardian Console, System Tray & Topmost Approval Popup**
    - **Automatic OS Display Language Sync (`i18n.py`)**: Automatically displays in **English** or **Simplified Chinese** following your system UI language in real time (optional override via `GDB_LANG=en|zh`).
    - **System Tray (Notification Area) Integration (`tray_icon.py`)**: Minimizing the window retracts it cleanly into the Windows system tray rather than cluttering the taskbar. Clicking the close (`X`) button prompts whether to **Minimize to Tray** or **Exit Application** with a **"Remember my choice"** checkbox (resettable anytime from the footer badge or tray right-click menu).
    - Topmost bottom-right approval card (`Allow Once` / `Allow Session` / `Whitelist` / `Deny`) with bottom-anchored action buttons and dynamic minimum sizing so buttons never clip — continuing to pop up reliably even while minimized to the system tray.
-   - 6-tab management console with High-DPI scaling awareness: **Monitor & Sessions**, **Pending Queue**, **Command Redlines** (with interactive Sandbox Tester), **Command Whitelist**, **AI Auto-Review**, and **MCP Services** (with Claude Desktop / Cursor `mcpServers` JSON paste-import, `.mcp_secrets.json` credential isolation, and live Tool Inspector sandbox).
+   - 7-tab management console with High-DPI scaling awareness: **Monitor & Sessions**, **Pending Queue**, **Command Redlines** (with interactive Sandbox Tester), **Command Whitelist**, **AI Auto-Review**, **MCP Services** (with Claude Desktop / Cursor `mcpServers` JSON paste-import, `.mcp_secrets.json` credential isolation, and live Tool Inspector sandbox), and **Audit Logs** (browse daily Command & MCP audit records, filter by date/keyword, inspect JSON details, or open `%USERPROFILE%\.gemini-desktop-bridge`).
 
 ## Installation & Standalone EXE Build
 
@@ -83,7 +86,7 @@ python daemon.py --seed --once
 All four self-contained test suites use isolated temporary directories and never touch real `%USERPROFILE%\.gemini` sessions:
 
 ```cmd
-python -m py_compile tray_icon.py i18n.py workspace_resolver.py mcp_manager.py policy_engine.py auto_reviewer.py gui_console.py daemon.py bridge.py interactive_shell.py build_exe.py
+python -m py_compile audit_logger.py tray_icon.py i18n.py workspace_resolver.py mcp_manager.py policy_engine.py auto_reviewer.py gui_console.py daemon.py bridge.py interactive_shell.py build_exe.py
 python test_roundtrip.py
 python test_interactive.py
 python test_daemon_policy.py
@@ -95,7 +98,8 @@ python test_mcp_gui.py
 ```text
 gemini-desktop-bridge/
   daemon.py               # Unified single-process daemon entry (MCP + ConPTY + GUI)
-  gui_console.py          # Bilingual High-DPI 6-tab Tkinter console, close dialog & approval popup
+  gui_console.py          # Bilingual High-DPI 7-tab Tkinter console, close dialog & approval popup
+  audit_logger.py         # Daily JSONL Command & MCP audit logger (max 180-day retention, secret redaction)
   tray_icon.py            # Pure-stdlib Win32 system tray (notification area) icon & context menu
   i18n.py                 # System display language detector & English / Chinese UI dictionary
   workspace_resolver.py   # Maps c_* sessions to real folders in Gemini connected_folders.json

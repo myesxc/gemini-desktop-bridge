@@ -199,13 +199,16 @@ def test_claude_json_import_and_mcp_approval(tmp_dir: Path, srv_script: Path) ->
           "mcpServers": {{
             "guarded-lab": {{
               "command": "{py_exe}",
-              "args": ["-u", "{srv_str}"],
-              "approval": "ask"
+              "args": ["-u", "{srv_str}"]
             }}
           }}
         }}"""
         cnt, ids = svc.mcp_mgr.import_json_snippet(snippet, persist=False)
         check(cnt == 1 and ids == ["guarded-lab"], "Claude/Cursor mcpServers JSON snippet imported")
+        check(
+            svc.mcp_mgr.get_server_approval_mode("guarded-lab") == "ask",
+            "newly imported MCP server defaults to 'ask' approval mode",
+        )
 
         pr = svc.mcp_mgr.probe_server("guarded-lab")
         check(pr["ok"], "imported guarded-lab probed ok")
@@ -266,7 +269,7 @@ def test_gui_6tab_mcp_smoke(tmp_dir: Path, srv_script: Path) -> None:
     root.withdraw()
     app = gui_console.BridgeConsoleWindow(svc, root=root)
     app.refresh_all_views()
-    check(len(app.nb.tabs()) == 6, "GUI console has 6 tabs including MCP Services")
+    check(len(app.nb.tabs()) == 7, "GUI console has 7 tabs including MCP Services and Audit Logs")
     check("demo-stdio" in app.mcp_tree.get_children(), "MCP treeview lists configured demo-stdio server")
     app.mcp_tree.selection_set("demo-stdio")
     app._on_mcp_tree_select()

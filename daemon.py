@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+import audit_logger
 import auto_reviewer
 import bridge
 import interactive_shell
@@ -43,6 +44,7 @@ class BridgeDaemonService:
         self,
         cfg: Dict[str, Any],
         config_path: Optional[Path] = None,
+        data_dir: Optional[Path] = None,
         test_workspace: Optional[str] = None,
         shell_exe: str = "cmd.exe",
         interval: float = 0.6,
@@ -53,6 +55,11 @@ class BridgeDaemonService:
     ):
         self.cfg = dict(cfg)
         self.config_path = config_path
+        self.data_dir = (
+            Path(data_dir).expanduser().resolve()
+            if data_dir
+            else (config_path.parent.resolve() if config_path else bridge.get_data_dir())
+        )
         self.test_workspace = test_workspace
         self.interval = max(0.2, float(interval))
         self.idle_timeout = float(idle_timeout)
@@ -66,7 +73,13 @@ class BridgeDaemonService:
         self._mcp_working: set = set()
         self._mcp_lock = threading.Lock()
 
-        secret_dir = config_path.parent if config_path else bridge.get_app_dir()
+        secret_dir = self.data_dir
+        retention_days = self.cfg.get("audit_retention_days", audit_logger.DEFAULT_RETENTION_DAYS)
+        self.audit_logger = audit_logger.AuditLogger(
+            data_dir=self.data_dir,
+            retention_days=retention_days,
+            log_fn=self.log,
+        )
         ar_cfg = cfg.get("auto_review") if isinstance(cfg.get("auto_review"), dict) else None
         self.reviewer = auto_reviewer.AutoReviewer(cfg=ar_cfg, secret_dir=secret_dir)
         self.approver = policy_engine.PolicyEngine(
@@ -75,6 +88,7 @@ class BridgeDaemonService:
             auto_reviewer=self.reviewer,
             interactive_cli_fallback=interactive_cli_fallback,
             log_fn=self.log,
+            audit_logger=self.audit_logger,
         )
         self.mcp_mgr = mcp_manager.McpManager(
             cfg=self.cfg,
@@ -166,6 +180,7 @@ class BridgeDaemonService:
                 async_dispatch=async_mode,
                 working_lock=self._mcp_lock,
                 mcp_mgr=self.mcp_mgr,
+                audit_log=self.audit_logger,
             )
             shell_handled = interactive_shell.tick_shell(
                 ws,
@@ -275,25 +290,29 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
-def _replace_existing_processes(here: Path) -> None:
+def _replace_existing_processes(data_dir: Path, legacy_dir: Optional[Path] = None) -> None:
     """Terminate older GeminiDesktopBridge / daemon.py / bridge.py / interactive_shell.py processes cleanly."""
     my_pid = os.getpid()
     parent_pid = os.getppid()
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    pid_file = here / PID_FILE_NAME
-    if pid_file.is_file():
-        try:
-            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            if old_pid not in (my_pid, parent_pid) and _pid_is_alive(old_pid):
-                subprocess.run(
-                    ["taskkill", "/PID", str(old_pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    creationflags=no_win,
-                )
-        except Exception:
-            pass
+    pid_dirs = [data_dir]
+    if legacy_dir is not None and legacy_dir != data_dir:
+        pid_dirs.append(legacy_dir)
+    for pdir in pid_dirs:
+        pid_file = pdir / PID_FILE_NAME
+        if pid_file.is_file():
+            try:
+                old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                if old_pid not in (my_pid, parent_pid) and _pid_is_alive(old_pid):
+                    subprocess.run(
+                        ["taskkill", "/PID", str(old_pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        creationflags=no_win,
+                    )
+            except Exception:
+                pass
 
     if os.name == "nt":
         # Also stop standalone python scripts or older GeminiDesktopBridge.exe instances
@@ -346,11 +365,21 @@ def main() -> int:
     _ensure_std_streams()
     args = build_parser().parse_args()
     here = bridge.get_app_dir()
-    config_path = Path(args.config) if args.config else here / "config.json"
+    if args.config:
+        config_path = Path(args.config).expanduser().resolve()
+        data_dir = config_path.parent
+        data_dir.mkdir(parents=True, exist_ok=True)
+    elif args.test_workspace:
+        data_dir = Path(args.test_workspace).expanduser().resolve() / ".gdb_data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        config_path = data_dir / "config.json"
+    else:
+        data_dir = bridge.ensure_data_dir()
+        config_path = data_dir / "config.json"
 
     should_replace = args.replace or (getattr(sys, "frozen", False) and not args.no_replace and not args.once)
     if should_replace and not args.test_workspace:
-        _replace_existing_processes(here)
+        _replace_existing_processes(data_dir, legacy_dir=here)
 
     loaded_cfg = bridge.load_config(config_path)
     merged: Dict[str, Any] = {
@@ -359,6 +388,7 @@ def main() -> int:
         "policy": "ask",
         "allowlist": [],
         "extra_roots": [],
+        "audit_retention_days": audit_logger.DEFAULT_RETENTION_DAYS,
     }
     merged.update(loaded_cfg)
 
@@ -378,6 +408,7 @@ def main() -> int:
     service = BridgeDaemonService(
         cfg=merged,
         config_path=config_path if not args.test_workspace else None,
+        data_dir=data_dir,
         test_workspace=args.test_workspace or None,
         shell_exe=args.shell,
         interval=args.interval,
@@ -406,7 +437,7 @@ def main() -> int:
         service.stop()
         return 0
 
-    pid_file = here / PID_FILE_NAME
+    pid_file = data_dir / PID_FILE_NAME
     if not args.test_workspace:
         try:
             pid_file.write_text(str(os.getpid()), encoding="utf-8")

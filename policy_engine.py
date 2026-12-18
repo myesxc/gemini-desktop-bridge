@@ -903,6 +903,7 @@ class PolicyEngine:
         interactive_cli_fallback: bool = True,
         on_change: Optional[Callable[[], None]] = None,
         log_fn: Optional[Callable[[str], None]] = None,
+        audit_logger: Any = None,
     ):
         self._lock = threading.RLock()
         self.config_path = config_path
@@ -910,6 +911,7 @@ class PolicyEngine:
         self.interactive_cli_fallback = interactive_cli_fallback
         self._on_change = on_change
         self._log_fn = log_fn
+        self.audit_logger = audit_logger
         override_cf = cfg.get("connected_folders_path") if isinstance(cfg, dict) else None
         self.ws_resolver = (
             workspace_resolver.GeminiWorkspaceResolver(Path(str(override_cf)))
@@ -1285,7 +1287,15 @@ class PolicyEngine:
 
     # ---- Full Runtime Approval Flow ----
 
-    def _record_audit(self, source: str, workspace: Path, command: str, verdict: ApprovalVerdict) -> None:
+    def _record_audit(
+        self,
+        source: str,
+        workspace: Path,
+        command: str,
+        verdict: ApprovalVerdict,
+        tool: str = "run_command",
+        cwd: str = "",
+    ) -> None:
         sess_id, _ = workspace_resolver.extract_session_info(workspace)
         disp_ws = self.ws_resolver.format_display_workspace(workspace)
         entry = {
@@ -1303,6 +1313,24 @@ class PolicyEngine:
             self._audit_log.insert(0, entry)
             if len(self._audit_log) > 100:
                 self._audit_log = self._audit_log[:100]
+            al = self.audit_logger
+        if al is not None and tool == "run_command":
+            try:
+                al.log_command(
+                    session_id=sess_id,
+                    workspace=disp_ws,
+                    source=source,
+                    command=redact_secrets(command),
+                    approved=verdict.approved,
+                    stage=verdict.stage,
+                    risk_level=verdict.risk_level,
+                    reason=verdict.reason,
+                    rule_id=verdict.rule_id,
+                    cwd=cwd,
+                    tool=tool,
+                )
+            except Exception:
+                pass
         self._notify_change()
 
     def get_audit_log(self) -> List[Dict[str, Any]]:
@@ -1352,9 +1380,10 @@ class PolicyEngine:
             return ApprovalVerdict(True, "whitelist", "非命令工具免审", risk_level="low")
 
         an = analyze_command(command)
+        eff_cwd = str((params or {}).get("cwd") or self.ws_resolver.default_exec_cwd(workspace))
         static_v = self.evaluate_static(command)
         if static_v.stage != "pending_review":
-            self._record_audit(source, workspace, command, static_v)
+            self._record_audit(source, workspace, command, static_v, tool=tool, cwd=eff_cwd)
             return static_v
 
         escalation_note = ""
@@ -1363,7 +1392,6 @@ class PolicyEngine:
         sess_id, _ = workspace_resolver.extract_session_info(workspace)
         cfg_folders = self.ws_resolver.get_configured_folders(workspace)
         disp_ws = " ; ".join(cfg_folders) if cfg_folders else ""
-        eff_cwd = str((params or {}).get("cwd") or self.ws_resolver.default_exec_cwd(workspace))
         ai_ws_context = disp_ws if disp_ws else f"(会话 {sess_id} 未配置选定工作区)"
 
         # Step 4: AI Auto-Review ("代我审核") when enabled
@@ -1389,7 +1417,7 @@ class PolicyEngine:
                     risk_level=risk_lv,
                 )
                 self._emit_log(f"[guard] AI auto-approved ({model_str}) [{sess_id}]: {redact_secrets(command)[:80]}")
-                self._record_audit(source, workspace, command, v)
+                self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)
                 return v
             if verdict_str == "deny":
                 v = ApprovalVerdict(
@@ -1399,7 +1427,7 @@ class PolicyEngine:
                     risk_level=risk_lv,
                 )
                 self._emit_log(f"[guard] AI auto-denied ({model_str}) [{sess_id}]: {redact_secrets(command)[:80]} -> {reason_str}")
-                self._record_audit(source, workspace, command, v)
+                self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)
                 return v
             escalation_note = f"🤖 代我审核转交人工 ({model_str}): {reason_str}"
 
@@ -1431,7 +1459,7 @@ class PolicyEngine:
             with self._lock:
                 if len(self._pending_tickets) >= 32:
                     v = ApprovalVerdict(False, "human", "待审队列已满 (>32)，触发背压拒绝", risk_level=risk_lv)
-                    self._record_audit(source, workspace, command, v)
+                    self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)
                     return v
                 self._pending_tickets[ticket.ticket_id] = ticket
             self._notify_change()
@@ -1446,7 +1474,7 @@ class PolicyEngine:
                     self._pending_tickets.pop(ticket.ticket_id, None)
                 self._notify_change()
                 v = ApprovalVerdict(False, "human", f"图形化审批超时 ({int(timeout_s)}s)，已自动拒绝", risk_level=risk_lv)
-                self._record_audit(source, workspace, command, v)
+                self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)
                 return v
 
             approved = bool(ticket.decision.get("approved"))
@@ -1457,7 +1485,7 @@ class PolicyEngine:
                 f"人工审批{'通过' if approved else '拒绝'} (粒度: {scope})",
                 risk_level=risk_lv,
             )
-            self._record_audit(source, workspace, command, v)
+            self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)
             return v
 
         # Step 6: Console fallback when running headless CLI without GUI
@@ -1468,7 +1496,7 @@ class PolicyEngine:
                 escalation_note or "需要人工审批，但当前运行在无界面非交互模式",
                 risk_level=risk_lv,
             )
-            self._record_audit(source, workspace, command, v)
+            self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)
             return v
 
         print("\n[guard] 需要人工审批命令")
@@ -1504,7 +1532,7 @@ class PolicyEngine:
             v = ApprovalVerdict(True, "human", "控制台人工批准并写入白名单", risk_level=risk_lv)
         else:
             v = ApprovalVerdict(False, "human", "控制台人工拒绝", risk_level=risk_lv)
-        self._record_audit(source, workspace, command, v)
+        self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)
         return v
 
     def approve(self, workspace: Path, tool: str, command: str, params: Optional[Dict[str, Any]] = None) -> bool:

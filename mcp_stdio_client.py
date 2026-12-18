@@ -127,7 +127,7 @@ def _run_session(server_cfg: dict, method: str, params: Optional[dict], timeout_
                 "params": {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.4.0"},
+                    "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.5.0"},
                 },
             },
         )

@@ -344,8 +344,13 @@ def test_gui_smoke() -> None:
     app.engine.resolve_ticket(heavy_ticket.ticket_id, approved=False, scope="once")
     app.popup.close()
 
-    # Verify Close Confirmation Dialog, Remember preference persistence, Minimize-to-Tray & Restore
+    # Verify title bar displays version number (v0.5.0)
+    import bridge
+    check(f"v{bridge.BRIDGE_VERSION}" in root.title(), f"Main window title shows version v{bridge.BRIDGE_VERSION}: {root.title()}")
+
+    # Verify Close Confirmation Dialog, Remember preference persistence, in-app Reset button, Minimize-to-Tray & Restore
     check(app.close_action == "ask", "Default close_action is 'ask'")
+    check(str(app.btn_reset_close_pref.cget("state")) == "disabled", "Reset Close Prompt button is disabled when close_action='ask'")
     app._on_window_close_button()
     check(app._close_dlg is not None and app._close_dlg.winfo_exists(), "Clicking X opens Close Confirmation Dialog")
     check(app._close_remember_var is not None, "Close Confirmation Dialog exposes 'Remember my choice' checkbox")
@@ -355,7 +360,8 @@ def test_gui_smoke() -> None:
     app.set_close_preference("minimize", persist=True)
     saved_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
     check(saved_cfg.get("close_action") == "minimize", "Remembered close_action persisted to config.json")
-    check("Minimize" in app.footer_close_pref_lbl.cget("text"), "Footer shows active remembered close action badge")
+    check("Minimize" in app.footer_close_pref_btn.cget("text"), "Footer shows active remembered close action reset button")
+    check(str(app.btn_reset_close_pref.cget("state")) == "normal", "Reset Close Prompt button is enabled when close_action='minimize'")
 
     app._on_window_close_button()
     check(app._in_tray and root.state() == "withdrawn", "With close_action=minimize, X minimizes directly to system tray")
@@ -373,9 +379,10 @@ def test_gui_smoke() -> None:
 
     app.restore_from_tray()
     check(not app._in_tray, "restore_from_tray restores window from system tray")
-    app.reset_close_preference()
+    app.btn_reset_close_pref.invoke()
     saved_cfg2 = json.loads(cfg_file.read_text(encoding="utf-8"))
-    check(saved_cfg2.get("close_action") == "ask", "reset_close_preference restores 'ask' in config.json")
+    check(saved_cfg2.get("close_action") == "ask", "In-app Reset Close Prompt button restores 'ask' in config.json")
+    check(str(app.btn_reset_close_pref.cget("state")) == "disabled", "Reset Close Prompt button returns to disabled after reset")
 
     tray_ref = app.tray
     root.update_idletasks()
@@ -434,7 +441,7 @@ def test_gemini_connected_folders_resolution() -> None:
     check(str(real_proj).lower() in rc["stdout"].lower(), "run_command defaults cwd to Gemini-selected workspace")
 
     # Verify GUI displays `c_*` in Session ID column and real folder (or empty `""`) in Workspace Path column
-    svc = daemon.BridgeDaemonService(cfg=cfg, quiet=True)
+    svc = daemon.BridgeDaemonService(cfg=cfg, data_dir=tasks_root.parent / "data", quiet=True)
     root = tk.Tk()
     root.withdraw()
     app = gui_console.BridgeConsoleWindow(svc, root=root)
@@ -444,6 +451,121 @@ def test_gemini_connected_folders_resolution() -> None:
     vals_empty = app.sess_tree.item(str(ws_empty.resolve()), "values")
     check(vals_bound[0] == "c_1111aaaa" and vals_bound[1] == str(real_proj), "GUI row for bound chat shows c_* and real workspace")
     check(vals_empty[0] == "c_2222bbbb" and vals_empty[1] == "", "GUI row for unbound chat shows c_* and empty workspace")
+    app._on_close()
+
+
+def test_audit_logs_and_data_dir_migration() -> None:
+    import datetime
+    import os
+    import audit_logger
+    import bridge
+    import daemon
+    import gui_console
+    import tkinter as tk
+
+    # 1. Default user-home data directory sits beside `.gemini`
+    prev_env = os.environ.pop("GDB_DATA_DIR", None)
+    try:
+        default_dir = bridge.get_data_dir()
+        check(
+            default_dir == (Path.home() / ".gemini-desktop-bridge").resolve(),
+            f"default data dir should be %USERPROFILE%\\.gemini-desktop-bridge, got {default_dir}",
+        )
+    finally:
+        if prev_env is not None:
+            os.environ["GDB_DATA_DIR"] = prev_env
+
+    tmp = ROOT / "test" / "audit_migration_test"
+    shutil.rmtree(tmp, ignore_errors=True)
+    legacy_dir = tmp / "legacy_app"
+    new_data_dir = tmp / ".gemini-desktop-bridge"
+    legacy_dir.mkdir(parents=True)
+
+    # 2. Legacy config & secret migration (non-destructive, does not overwrite existing)
+    (legacy_dir / "config.json").write_text('{"policy": "allowlist"}', encoding="utf-8")
+    (legacy_dir / ".auto_review_secret.json").write_text('{"api_key": "k-old"}', encoding="utf-8")
+    (legacy_dir / ".mcp_secrets.json").write_text('{"s1": {"bearer_token": "tok"}}', encoding="utf-8")
+
+    migrated = bridge.ensure_data_dir(data_dir=new_data_dir, migrate_from=legacy_dir)
+    check(migrated == new_data_dir.resolve(), "ensure_data_dir returns resolved target")
+    check((new_data_dir / "config.json").is_file(), "migrated config.json into .gemini-desktop-bridge")
+    check((new_data_dir / ".auto_review_secret.json").is_file(), "migrated .auto_review_secret.json")
+    check((new_data_dir / ".mcp_secrets.json").is_file(), "migrated .mcp_secrets.json")
+    # Modify destination and ensure second call does not overwrite
+    (new_data_dir / "config.json").write_text('{"policy": "ask"}', encoding="utf-8")
+    bridge.ensure_data_dir(data_dir=new_data_dir, migrate_from=legacy_dir)
+    check('"ask"' in (new_data_dir / "config.json").read_text(encoding="utf-8"), "existing destination config preserved")
+
+    # 3. Daily JSONL rotation, secret redaction & 180-day max retention pruning
+    ref_day = datetime.date(2026, 12, 18)
+    check(audit_logger.clamp_retention_days(999) == 180, "retention days capped at 180 (half a year)")
+    al = audit_logger.AuditLogger(data_dir=new_data_dir, retention_days=365, today_fn=lambda: ref_day)
+    check(al.retention_days == 180, "AuditLogger enforces 180-day max cap")
+
+    # Seed expired (180d & 200d old) and valid (179d old) daily log files
+    old_200 = (ref_day - datetime.timedelta(days=200)).isoformat()
+    old_180 = (ref_day - datetime.timedelta(days=180)).isoformat()
+    keep_179 = (ref_day - datetime.timedelta(days=179)).isoformat()
+    (al.commands_dir / f"{old_200}.jsonl").write_text('{"command":"ancient"}\n', encoding="utf-8")
+    (al.commands_dir / f"{old_180}.jsonl").write_text('{"command":"expired"}\n', encoding="utf-8")
+    (al.commands_dir / f"{keep_179}.jsonl").write_text('{"command":"kept"}\n', encoding="utf-8")
+    (al.mcp_dir / f"{old_200}.jsonl").write_text('{"tool":"old_mcp"}\n', encoding="utf-8")
+    (al.mcp_dir / f"{keep_179}.jsonl").write_text('{"tool":"kept_mcp"}\n', encoding="utf-8")
+
+    removed = al.cleanup_expired_logs(today=ref_day)
+    check(removed == 3, f"pruned 3 expired daily files (>=180d), got {removed}")
+    check(not (al.commands_dir / f"{old_200}.jsonl").exists(), "200-day command log removed")
+    check(not (al.commands_dir / f"{old_180}.jsonl").exists(), "180-day command log removed")
+    check((al.commands_dir / f"{keep_179}.jsonl").exists(), "179-day command log retained")
+    check(not (al.mcp_dir / f"{old_200}.jsonl").exists(), "200-day MCP log removed")
+    check((al.mcp_dir / f"{keep_179}.jsonl").exists(), "179-day MCP log retained")
+
+    # 4. End-to-end daemon command & MCP audit logging + secret redaction + GUI Audit Logs tab
+    ws = tmp / "tasks" / "user1" / "c_audit01" / "workspace"
+    ws.mkdir(parents=True)
+    cfg = {
+        "tasks_root": str(tmp / "tasks"),
+        "accounts": ["user1"],
+        "policy": "ask",
+        "whitelist_rules": [{"kind": "prefix", "pattern": "echo", "enabled": True}],
+        "audit_retention_days": 180,
+    }
+    svc = daemon.BridgeDaemonService(cfg=cfg, config_path=new_data_dir / "config.json", data_dir=new_data_dir, quiet=True)
+    svc.seed_all(force=True)
+
+    # Trigger an allowed command (with secret token) and a redline-blocked command
+    v1 = svc.approver.approve_with_detail(ws, "run_command", "echo Bearer secret_token_12345678", source="shell")
+    v2 = svc.approver.approve_with_detail(ws, "run_command", "format C: /fs:ntfs", source="shell")
+    check(v1.approved and not v2.approved, "command verdicts produced for audit")
+
+    # Trigger an MCP bus request with sensitive key in arguments
+    req_path = ws / ".mcp" / "req" / "audit-echo-1.json"
+    req_path.write_text(
+        json.dumps({"id": "audit-echo-1", "tool": "echo", "params": {"text": "hi", "api_key": "supersecret999"}}),
+        encoding="utf-8",
+    )
+    svc.tick_once(async_mode=False)
+
+    today_str = datetime.date.today().isoformat()
+    cmd_entries = svc.audit_logger.read_entries("commands", date_str=today_str)
+    mcp_entries = svc.audit_logger.read_entries("mcp", date_str=today_str)
+    check(len(cmd_entries) >= 2, f"expected >=2 command audit entries today, got {len(cmd_entries)}")
+    check(len(mcp_entries) >= 1, f"expected >=1 MCP audit entries today, got {len(mcp_entries)}")
+    check("secret_token_12345678" not in json.dumps(cmd_entries), "Bearer token redacted in command audit log")
+    check("supersecret999" not in json.dumps(mcp_entries), "api_key redacted in MCP audit log")
+
+    # Verify GUI 7th tab (`Audit Logs`) renders both command & MCP entries in zh and en
+    root = tk.Tk()
+    root.withdraw()
+    app = gui_console.BridgeConsoleWindow(svc, root=root, lang="zh", enable_tray=False)
+    app.refresh_audit_view(force=True)
+    check(len(app.audit_tree.get_children()) >= 2, "GUI Audit Logs tab displays command entries")
+    app.audit_cat_var.set("mcp")
+    app._on_audit_category_changed()
+    check(len(app.audit_tree.get_children()) >= 1, "GUI Audit Logs tab displays MCP entries")
+    app.set_language("en")
+    app.refresh_audit_view(force=True)
+    check("Audit Logs" in app.nb.tab(app.tab_audit, "text"), "GUI Audit Logs tab translates to English")
     app._on_close()
 
 
@@ -458,6 +580,7 @@ def main() -> int:
     test_unified_daemon_single_process()
     test_gui_smoke()
     test_gemini_connected_folders_resolution()
+    test_audit_logs_and_data_dir_migration()
     print("ALL DAEMON & POLICY TESTS PASS")
     return 0
 

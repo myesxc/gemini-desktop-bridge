@@ -99,9 +99,9 @@ def normalize_server_entry(server_id: str, raw: Dict[str, Any]) -> Dict[str, Any
 
     enabled = bool(raw.get("enabled", True))
     description = str(raw.get("description") or "").strip()
-    approval = str(raw.get("approval") or "trusted").strip().lower()
+    approval = str(raw.get("approval") or "ask").strip().lower()
     if approval not in ("trusted", "ask"):
-        approval = "trusted"
+        approval = "ask"
     keep_alive = bool(raw.get("keep_alive", True))
     try:
         timeout_ms = max(2000, min(300_000, int(raw.get("timeout_ms") or raw.get("timeoutMs") or DEFAULT_TIMEOUT_MS)))
@@ -224,7 +224,7 @@ class _StdioConnection:
                 "params": {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.4.0"},
+                    "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.5.0"},
                 },
             }
         )
@@ -474,7 +474,7 @@ class _HttpConnection:
             "params": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.4.0"},
+                "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.5.0"},
             },
         }
         try:
@@ -953,7 +953,7 @@ class McpManager:
     def get_server_approval_mode(self, server_id: str) -> str:
         with self._lock:
             srv = self.servers.get(server_id)
-            return str(srv.get("approval", "trusted")) if srv else "ask"
+            return str(srv.get("approval", "ask")) if srv else "ask"
 
     def snapshot(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -985,7 +985,7 @@ class McpManager:
                 catalog[sid] = {
                     "transport": srv["transport"],
                     "description": srv.get("description", ""),
-                    "approval": srv.get("approval", "trusted"),
+                    "approval": srv.get("approval", "ask"),
                     "status": rt.get("status", "idle"),
                     "tools": tools_summary,
                 }

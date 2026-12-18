@@ -42,11 +42,14 @@
    - 支持 `off`、`strict`（保守模式：仅 `low` 只读操作放行）、`balanced`（平衡模式：常规开发测试放行，高危或存疑转人工）与自定义偏好。
    - 原生支持 **OpenAI 兼容接口**、**Anthropic Messages**、**Google Gemini** 三种协议，API Key 独立隔离于 `.auto_review_secret.json`。
    - **代码级安全护栏**：凡命中静态高危特征或模型评定 `high` 风险，代码层强制降级转交人工图形弹窗；超时或异常一律安全回退人工弹窗。
-4. **多语言（中/英跟随系统）高 DPI 六页签控制台、状态栏托盘与置顶审批弹窗**
+4. **命令与 MCP 按天审计日志 + 用户目录统一存储 (`audit_logger.py`)**
+   - **统一存储于用户主目录**：配置文件（`config.json`）、敏感密钥（`.auto_review_secret.json`、`.mcp_secrets.json`）与审计日志全部存放在 `%USERPROFILE%\.gemini-desktop-bridge` 下，与 `.gemini` 同级存放；首次启动时自动从旧程序目录无损迁移已有配置。
+   - **按天落盘与半年自动轮转**：分别将每条命令裁决/执行（`logs/commands/YYYY-MM-DD.jsonl`）与每次 MCP 请求/工具调用（`logs/mcp/YYYY-MM-DD.jsonl`）以结构化 JSONL 按天持久化，自动脱敏凭据与 Token，并自动清理超过 **180 天（半年）** 的过期日志文件。
+5. **多语言（中/英跟随系统）高 DPI 七页签控制台、状态栏托盘与置顶审批弹窗**
    - **系统显示语言自动跟随 (`i18n.py`)**：自动读取操作系统界面语言并在**简体中文**与**英语 (English)** 之间自适应切换（亦可通过环境变量 `GDB_LANG=en|zh` 手动指定）。
    - **最小化缩回状态栏托盘与关闭记忆 (`tray_icon.py`)**：最小化时自动缩回到系统状态栏（托盘通知区）而不再占用普通任务栏窗口；点击关闭 (`X`) 按钮时询问**最小化到状态栏**还是**退出程序**，并支持勾选「**记住我的选择**」（后续可随时在窗口底部状态栏或托盘右键菜单一键重置）。
    - 置顶审批卡片弹窗：底部操作按钮栏优先锚定并动态锁定弹窗最低尺寸，在后台缩回托盘期间遇到需确认命令仍会自动置顶弹出（提供 **允许一次 / 本会话允许 / 加入白名单 / 拒绝执行**）。
-   - 六页签守护控制台（内置高 DPI 缩放感知与最低窗口宽度保护）：**监控与会话**、**待审命令**、**命令红线**（含规则沙盘测试器）、**命令白名单**、**代我审核 (AI)**、**MCP 服务**（支持 Claude Desktop / Cursor `mcpServers` JSON 一键粘贴导入、密钥隔离存储 `.mcp_secrets.json` 及在线 Tool Inspector 试运行沙盘）。
+   - 七页签守护控制台（内置高 DPI 缩放感知与最低窗口宽度保护）：**监控与会话**、**待审命令**、**命令红线**（含规则沙盘测试器）、**命令白名单**、**代我审核 (AI)**、**MCP 服务**（支持 Claude Desktop / Cursor `mcpServers` JSON 一键粘贴导入、密钥隔离存储 `.mcp_secrets.json` 及在线 Tool Inspector 试运行沙盘）、**审计日志**（按日期与关键词检索每日命令与 MCP 审计记录，支持查看完整 JSON 详情与一键打开 `%USERPROFILE%\.gemini-desktop-bridge`）。
 
 ## 安装与单文件 EXE 打包
 
@@ -83,7 +86,7 @@ python daemon.py --seed --once
 四套自包含测试均在独立临时目录中运行，不会影响真实的 `%USERPROFILE%\.gemini` 会话：
 
 ```cmd
-python -m py_compile tray_icon.py i18n.py workspace_resolver.py mcp_manager.py policy_engine.py auto_reviewer.py gui_console.py daemon.py bridge.py interactive_shell.py build_exe.py
+python -m py_compile audit_logger.py tray_icon.py i18n.py workspace_resolver.py mcp_manager.py policy_engine.py auto_reviewer.py gui_console.py daemon.py bridge.py interactive_shell.py build_exe.py
 python test_roundtrip.py
 python test_interactive.py
 python test_daemon_policy.py
@@ -95,7 +98,8 @@ python test_mcp_gui.py
 ```text
 gemini-desktop-bridge/
   daemon.py               # 单进程统一守护服务入口（MCP + ConPTY + GUI）
-  gui_console.py          # 中英双语高 DPI Tkinter 六页签控制台、关闭询问框与置顶安全审批弹窗
+  gui_console.py          # 中英双语高 DPI Tkinter 七页签控制台、关闭询问框与置顶安全审批弹窗
+  audit_logger.py         # 按天保存的命令与 MCP JSONL 审计日志器（最长 180 天自动清理、凭据脱敏）
   tray_icon.py            # 纯标准库 Win32 系统状态栏托盘图标与右键菜单控制器
   i18n.py                 # 操作系统显示语言自动检测与中英双语词典
   workspace_resolver.py   # 读取 Gemini connected_folders.json 映射 c_* 会话与真实选定工作区

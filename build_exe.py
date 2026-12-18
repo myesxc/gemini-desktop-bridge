@@ -131,6 +131,7 @@ def main() -> int:
         print("[build] bundling native pywinpty (ConPTY) binaries")
 
     for mod in (
+        "audit_logger",
         "auto_reviewer",
         "bridge",
         "gui_console",

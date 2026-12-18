@@ -519,7 +519,7 @@ class BridgeConsoleWindow:
         self._close_dlg: Optional[tk.Toplevel] = None
         self._close_remember_var: Optional[tk.BooleanVar] = None
 
-        self.root.title(self._t("win_title_main", app=APP_DISPLAY_NAME))
+        self.root.title(self._t("win_title_main", app=APP_DISPLAY_NAME, ver=bridge.BRIDGE_VERSION))
         self._icon_img = build_app_photo_icon(self.root)
         if self._icon_img is not None:
             try:
@@ -554,11 +554,15 @@ class BridgeConsoleWindow:
             )
             self.tray.start()
 
-        # Hook callbacks into engine, reviewer, mcp_mgr, and daemon
+        # Hook callbacks into engine, reviewer, mcp_mgr, audit_logger, and daemon
+        self._audit_dirty = True
+        self._audit_entries: List[Dict[str, Any]] = []
         self.engine.set_gui_presenter(lambda _ticket: self.mark_dirty())
         self.engine._on_change = self.mark_dirty
         self.reviewer._on_change = self.mark_dirty
         self.daemon.set_mcp_ui_listener(self.mark_dirty)
+        if getattr(self.daemon, "audit_logger", None) is not None:
+            self.daemon.audit_logger.set_on_entry(self._on_audit_entry_added)
         self.daemon.add_log_listener(self.enqueue_log)
 
         self._setup_styles()
@@ -596,7 +600,7 @@ class BridgeConsoleWindow:
         self._label_to_policy = {v: k for k, v in self._policy_labels.items()}
         self._ar_labels = get_auto_review_labels(self.lang)
         self._label_to_ar = {v: k for k, v in self._ar_labels.items()}
-        self.root.title(self._t("win_title_main", app=APP_DISPLAY_NAME))
+        self.root.title(self._t("win_title_main", app=APP_DISPLAY_NAME, ver=bridge.BRIDGE_VERSION))
 
         for w in self._ui_containers:
             if w.winfo_exists():
@@ -695,6 +699,10 @@ class BridgeConsoleWindow:
         self._log_queue.put(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
     def mark_dirty(self) -> None:
+        self._dirty_state = True
+
+    def _on_audit_entry_added(self, _category: str, _record: Dict[str, Any]) -> None:
+        self._audit_dirty = True
         self._dirty_state = True
 
     @staticmethod
@@ -813,17 +821,22 @@ class BridgeConsoleWindow:
         self.footer_author_lbl.pack(side="left")
         self.footer_author_lbl.bind("<Button-1>", self._open_project_repo)
 
-        self.footer_close_pref_lbl = tk.Label(
+        self.footer_close_pref_btn = tk.Button(
             footer,
             text="",
-            bg="#ffffff",
-            fg="#64748b",
-            font=("Microsoft YaHei UI", 8),
+            bg="#eff6ff",
+            fg="#1d4ed8",
+            activebackground="#dbeafe",
+            activeforeground="#1e40af",
+            relief="groove",
+            bd=1,
+            font=("Microsoft YaHei UI", 8, "bold"),
+            padx=8,
+            pady=1,
             cursor="hand2",
+            command=self.reset_close_preference,
         )
-        self.footer_close_pref_lbl.pack(side="left", padx=(self._px(12), 0))
-        self.footer_close_pref_lbl.bind("<Button-1>", lambda _e: self.reset_close_preference())
-        self._refresh_footer_close_badge()
+        self.footer_close_pref_lbl = self.footer_close_pref_btn
 
         # 3. Main Notebook
         self.nb = ttk.Notebook(self.root)
@@ -836,6 +849,7 @@ class BridgeConsoleWindow:
         self.tab_whitelist = ttk.Frame(self.nb, padding=self._px(10))
         self.tab_autoreview = ttk.Frame(self.nb, padding=self._px(10))
         self.tab_mcp = ttk.Frame(self.nb, padding=self._px(10))
+        self.tab_audit = ttk.Frame(self.nb, padding=self._px(10))
 
         self.nb.add(self.tab_monitor, text=self._t("tab_monitor"))
         self.nb.add(self.tab_pending, text=self._t("tab_pending", n=0))
@@ -843,6 +857,7 @@ class BridgeConsoleWindow:
         self.nb.add(self.tab_whitelist, text=self._t("tab_whitelist"))
         self.nb.add(self.tab_autoreview, text=self._t("tab_autoreview"))
         self.nb.add(self.tab_mcp, text=self._t("tab_mcp_init"))
+        self.nb.add(self.tab_audit, text=self._t("tab_audit"))
 
         self._build_tab_monitor()
         self._build_tab_pending()
@@ -850,6 +865,7 @@ class BridgeConsoleWindow:
         self._build_tab_whitelist()
         self._build_tab_autoreview()
         self._build_tab_mcp()
+        self._build_tab_audit()
 
     # ---- Tab 1: Monitor & Sessions ----
     def _build_tab_monitor(self) -> None:
@@ -908,6 +924,11 @@ class BridgeConsoleWindow:
         self.autoscroll_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(log_ctrl, text=self._t("chk_autoscroll"), variable=self.autoscroll_var).pack(side="left")
         ttk.Button(log_ctrl, text=self._t("btn_clear_log"), command=self._clear_log).pack(side="right")
+        self.btn_reset_close_pref = ttk.Button(
+            log_ctrl, text=self._t("btn_reset_close_pref"), command=self.reset_close_preference
+        )
+        self.btn_reset_close_pref.pack(side="right", padx=(0, 6))
+        self._refresh_footer_close_badge()
 
         log_holder = tk.Frame(log_box, bg="#0f172a", highlightbackground="#cbd5e1", highlightthickness=1)
         log_holder.pack(fill="both", expand=True)
@@ -1532,11 +1553,11 @@ class BridgeConsoleWindow:
         f2 = ttk.Frame(form_box)
         f2.pack(fill="x", pady=(0, 5))
         ttk.Label(f2, text=self._t("lbl_sec_appr")).pack(side="left")
-        self.mcp_appr_var = tk.StringVar(value=self._t("mcp_appr_trusted"))
+        self.mcp_appr_var = tk.StringVar(value=self._t("mcp_appr_ask"))
         ttk.Combobox(
             f2,
             textvariable=self.mcp_appr_var,
-            values=[self._t("mcp_appr_trusted"), self._t("mcp_appr_ask")],
+            values=[self._t("mcp_appr_ask"), self._t("mcp_appr_trusted")],
             state="readonly",
             width=25,
         ).pack(side="left", padx=(4, 12))
@@ -1682,7 +1703,7 @@ class BridgeConsoleWindow:
         self.mcp_enabled_var.set(True)
         self.mcp_trans_var.set("stdio")
         self.mcp_timeout_var.set("30000")
-        self.mcp_appr_var.set(self._t("mcp_appr_trusted"))
+        self.mcp_appr_var.set(self._t("mcp_appr_ask"))
         self.mcp_keepalive_var.set(True)
         self.mcp_desc_var.set("")
         self.mcp_cmd_var.set("")
@@ -1708,7 +1729,7 @@ class BridgeConsoleWindow:
         self.mcp_trans_var.set(full.get("transport", "stdio"))
         self.mcp_timeout_var.set(str(full.get("timeout_ms", 30000)))
         self.mcp_appr_var.set(
-            self._t("mcp_appr_ask") if full.get("approval") == "ask" else self._t("mcp_appr_trusted")
+            self._t("mcp_appr_trusted") if full.get("approval") == "trusted" else self._t("mcp_appr_ask")
         )
         self.mcp_keepalive_var.set(bool(full.get("keep_alive", True)))
         self.mcp_desc_var.set(full.get("description", ""))
@@ -1945,18 +1966,235 @@ class BridgeConsoleWindow:
 
         def _worker() -> None:
             started = time.perf_counter()
+            ok = False
+            res_obj = None
+            err_msg = None
             try:
-                res = self.mcp_mgr.call_tool(sid, tname, args_obj)
+                res_obj = self.mcp_mgr.call_tool(sid, tname, args_obj)
+                ok = True
                 ms = int((time.perf_counter() - started) * 1000)
-                pretty = self._t("mcp_call_ok", ms=ms) + json.dumps(res, ensure_ascii=False, indent=2)
+                pretty = self._t("mcp_call_ok", ms=ms) + json.dumps(res_obj, ensure_ascii=False, indent=2)
             except Exception as exc:
                 ms = int((time.perf_counter() - started) * 1000)
-                pretty = self._t("mcp_call_fail", ms=ms, err=str(exc))
+                err_msg = str(exc)
+                pretty = self._t("mcp_call_fail", ms=ms, err=err_msg)
+            al = getattr(self.daemon, "audit_logger", None)
+            if al is not None:
+                try:
+                    al.log_mcp(
+                        session_id="gui",
+                        workspace="",
+                        request_id=f"gui-{int(time.time() * 1000)}",
+                        tool="mcp_call",
+                        server=sid,
+                        mcp_tool=tname,
+                        arguments=args_obj,
+                        ok=ok,
+                        stage="trusted" if ok else "error",
+                        elapsed_ms=ms,
+                        error=err_msg,
+                        result=res_obj,
+                        source="gui_inspector",
+                    )
+                except Exception:
+                    pass
             self.root.after(
                 0, lambda p=pretty: (self.mcp_call_out_txt.delete("1.0", "end"), self.mcp_call_out_txt.insert("1.0", p))
             )
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # ---- Tab 7: Audit Logs (Commands & MCP) ----
+    def _build_tab_audit(self) -> None:
+        info_bar = ttk.Frame(self.tab_audit)
+        info_bar.pack(fill="x", pady=(0, self._px(6)))
+        self.audit_info_var = tk.StringVar(value="")
+        info_lbl = ttk.Label(info_bar, textvariable=self.audit_info_var, foreground="#334155")
+        info_lbl.pack(side="left", fill="x", expand=True)
+        bind_auto_wrap(info_lbl, pad=20, min_wrap=280)
+        ttk.Button(info_bar, text=self._t("audit_btn_prune"), command=self._audit_prune_now).pack(side="right", padx=(6, 0))
+        ttk.Button(info_bar, text=self._t("audit_btn_open_data"), command=self._audit_open_data_dir).pack(side="right", padx=(6, 0))
+        ttk.Button(info_bar, text=self._t("audit_btn_open_logs"), command=self._audit_open_logs_dir).pack(side="right", padx=(6, 0))
+
+        flt_bar = ttk.Frame(self.tab_audit)
+        flt_bar.pack(fill="x", pady=(0, self._px(6)))
+        ttk.Label(flt_bar, text=self._t("audit_cat_lbl")).pack(side="left")
+        self.audit_cat_var = tk.StringVar(value="commands")
+        ttk.Radiobutton(
+            flt_bar,
+            text=self._t("audit_cat_commands"),
+            variable=self.audit_cat_var,
+            value="commands",
+            command=self._on_audit_category_changed,
+        ).pack(side="left", padx=(6, 8))
+        ttk.Radiobutton(
+            flt_bar,
+            text=self._t("audit_cat_mcp"),
+            variable=self.audit_cat_var,
+            value="mcp",
+            command=self._on_audit_category_changed,
+        ).pack(side="left", padx=(0, 14))
+
+        ttk.Label(flt_bar, text=self._t("audit_date_lbl")).pack(side="left")
+        self.audit_date_var = tk.StringVar(value="")
+        self.audit_date_cb = ttk.Combobox(flt_bar, textvariable=self.audit_date_var, state="readonly", width=14)
+        self.audit_date_cb.pack(side="left", padx=(6, 14))
+        self.audit_date_cb.bind("<<ComboboxSelected>>", lambda _e: self.refresh_audit_view(force=True))
+
+        ttk.Label(flt_bar, text=self._t("audit_search_lbl")).pack(side="left")
+        self.audit_kw_var = tk.StringVar(value="")
+        kw_ent = ttk.Entry(flt_bar, textvariable=self.audit_kw_var, width=24)
+        kw_ent.pack(side="left", padx=(6, 6))
+        kw_ent.bind("<Return>", lambda _e: self.refresh_audit_view(force=True))
+        ttk.Button(flt_bar, text=self._t("audit_btn_refresh"), command=lambda: self.refresh_audit_view(force=True)).pack(side="left")
+
+        cols = ("time", "session", "channel", "result", "stage", "summary")
+        self.audit_tree = self._create_scrolled_treeview(self.tab_audit, cols, height=11, expand=True, pady=(0, self._px(6)))
+        self.audit_tree.heading("time", text=self._t("audit_col_time"))
+        self.audit_tree.heading("session", text=self._t("audit_col_session"))
+        self.audit_tree.heading("channel", text=self._t("audit_col_channel"))
+        self.audit_tree.heading("result", text=self._t("audit_col_result"))
+        self.audit_tree.heading("stage", text=self._t("audit_col_stage"))
+        self.audit_tree.heading("summary", text=self._t("audit_col_summary"))
+        self.audit_tree.column("time", width=self._px(84), minwidth=self._px(72), stretch=False)
+        self.audit_tree.column("session", width=self._px(140), minwidth=self._px(100), stretch=False)
+        self.audit_tree.column("channel", width=self._px(120), minwidth=self._px(85), stretch=False)
+        self.audit_tree.column("result", width=self._px(88), minwidth=self._px(72), stretch=False)
+        self.audit_tree.column("stage", width=self._px(130), minwidth=self._px(95), stretch=False)
+        self.audit_tree.column("summary", width=self._px(380), minwidth=self._px(200), stretch=True)
+        self.audit_tree.bind("<<TreeviewSelect>>", self._on_audit_row_select)
+
+        det_box = ttk.LabelFrame(self.tab_audit, text=self._t("audit_det_lf"))
+        det_box.pack(fill="x")
+        det_holder = tk.Frame(det_box, bg="#0f172a")
+        det_holder.pack(fill="x")
+        self.audit_det_txt = tk.Text(
+            det_holder,
+            height=7,
+            bg="#0f172a",
+            fg="#e2e8f0",
+            font=("Consolas", 9),
+            wrap="word",
+            relief="flat",
+            padx=8,
+            pady=6,
+        )
+        det_scroll = ttk.Scrollbar(det_holder, orient="vertical", command=self.audit_det_txt.yview)
+        self.audit_det_txt.configure(yscrollcommand=det_scroll.set)
+        det_scroll.pack(side="right", fill="y")
+        self.audit_det_txt.pack(side="left", fill="both", expand=True)
+        self.audit_det_txt.insert("1.0", self._t("audit_det_empty"))
+        self.audit_det_txt.configure(state="disabled")
+
+    def _on_audit_category_changed(self) -> None:
+        self.audit_date_var.set("")
+        self.refresh_audit_view(force=True)
+
+    def _audit_open_logs_dir(self) -> None:
+        al = getattr(self.daemon, "audit_logger", None)
+        if al is None:
+            return
+        try:
+            al.logs_dir.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(al.logs_dir))  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _audit_open_data_dir(self) -> None:
+        al = getattr(self.daemon, "audit_logger", None)
+        target = al.data_dir if al is not None else self.daemon.data_dir
+        try:
+            Path(target).mkdir(parents=True, exist_ok=True)
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _audit_prune_now(self) -> None:
+        al = getattr(self.daemon, "audit_logger", None)
+        if al is None:
+            return
+        removed = al.cleanup_expired_logs()
+        self.refresh_audit_view(force=True)
+        messagebox.showinfo(self._t("dlg_info"), self._t("audit_pruned_msg", n=removed, days=al.retention_days))
+
+    def _on_audit_row_select(self, _ev=None) -> None:
+        sel = self.audit_tree.selection()
+        if not sel:
+            return
+        try:
+            idx = int(sel[0])
+            rec = self._audit_entries[idx]
+        except (ValueError, IndexError):
+            return
+        pretty = json.dumps(rec, ensure_ascii=False, indent=2)
+        self.audit_det_txt.configure(state="normal")
+        self.audit_det_txt.delete("1.0", "end")
+        self.audit_det_txt.insert("1.0", pretty)
+        self.audit_det_txt.configure(state="disabled")
+
+    def refresh_audit_view(self, force: bool = False) -> None:
+        al = getattr(self.daemon, "audit_logger", None)
+        if al is None or not hasattr(self, "audit_tree"):
+            return
+        if not force and not self._audit_dirty:
+            return
+        self._audit_dirty = False
+        stats = al.get_stats()
+        self.audit_info_var.set(
+            self._t(
+                "audit_info_fmt",
+                dir=stats["data_dir"],
+                days=stats["retention_days"],
+                cmd_days=stats["command_days"],
+                mcp_days=stats["mcp_days"],
+            )
+        )
+        cat = self.audit_cat_var.get() or "commands"
+        dates = al.list_dates(cat)
+        self.audit_date_cb["values"] = dates
+        cur_date = self.audit_date_var.get().strip()
+        if dates:
+            if cur_date not in dates:
+                cur_date = dates[0]
+                self.audit_date_var.set(cur_date)
+        else:
+            cur_date = ""
+            self.audit_date_var.set(self._t("audit_no_dates"))
+
+        kw = self.audit_kw_var.get().strip()
+        entries = al.read_entries(cat, date_str=cur_date, keyword=kw, limit=500) if cur_date else []
+        self._audit_entries = entries
+        for item in self.audit_tree.get_children():
+            self.audit_tree.delete(item)
+        for idx, rec in enumerate(entries):
+            row_tag = "odd" if idx % 2 else "even"
+            if cat == "commands":
+                res_txt = self._t("audit_res_allow") if rec.get("approved") else self._t("audit_res_deny")
+                chan = rec.get("source") or "shell"
+                stage = f"{rec.get('stage') or '-'} ({rec.get('risk_level') or '-'})"
+                summary = (rec.get("command") or "").replace("\n", " ")[:180]
+            else:
+                res_txt = self._t("audit_res_ok") if rec.get("ok") else self._t("audit_res_err")
+                chan = rec.get("server") or rec.get("source") or "bus"
+                stage = rec.get("mcp_tool") or rec.get("tool") or "-"
+                ms = rec.get("elapsed_ms")
+                ms_part = f"[{ms}ms] " if ms is not None else ""
+                body = rec.get("error") or rec.get("result_summary") or json.dumps(rec.get("arguments") or {}, ensure_ascii=False)
+                summary = (ms_part + str(body)).replace("\n", " ")[:180]
+            self.audit_tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                tags=(row_tag,),
+                values=(
+                    rec.get("time") or "",
+                    rec.get("session_id") or "-",
+                    chan,
+                    res_txt,
+                    stage,
+                    summary,
+                ),
+            )
 
     # ---- Periodic UI Sync ----
 
@@ -2158,9 +2396,9 @@ class BridgeConsoleWindow:
             sid = cfg_s["id"]
             st_txt = self._t("mcp_st_on") if cfg_s.get("enabled", True) else self._t("mcp_st_off")
             appr_txt = (
-                self._t("mcp_appr_ask_short")
-                if cfg_s.get("approval") == "ask"
-                else self._t("mcp_appr_trusted_short")
+                self._t("mcp_appr_trusted_short")
+                if cfg_s.get("approval") == "trusted"
+                else self._t("mcp_appr_ask_short")
             )
             if cfg_s["transport"] == "http":
                 conn_txt = "Streamable HTTP"
@@ -2195,6 +2433,9 @@ class BridgeConsoleWindow:
             if sid in mcp_sel:
                 self.mcp_tree.selection_add(sid)
 
+        # 8. Audit Logs tab (lazy refresh only when dirty)
+        self.refresh_audit_view(force=False)
+
     # ---- System Tray & Close Preference Management ----
 
     def _build_tray_tooltip(self) -> str:
@@ -2213,14 +2454,20 @@ class BridgeConsoleWindow:
         }
 
     def _refresh_footer_close_badge(self) -> None:
-        if not hasattr(self, "footer_close_pref_lbl") or not self.footer_close_pref_lbl.winfo_exists():
-            return
-        if self.close_action == "minimize":
-            self.footer_close_pref_lbl.configure(text=self._t("footer_close_pref_min"))
-        elif self.close_action == "exit":
-            self.footer_close_pref_lbl.configure(text=self._t("footer_close_pref_exit"))
-        else:
-            self.footer_close_pref_lbl.configure(text="")
+        if hasattr(self, "footer_close_pref_btn") and self.footer_close_pref_btn.winfo_exists():
+            if self.close_action == "minimize":
+                self.footer_close_pref_btn.configure(text=self._t("footer_close_pref_min"))
+                if not self.footer_close_pref_btn.winfo_ismapped():
+                    self.footer_close_pref_btn.pack(side="left", padx=(self._px(12), 0))
+            elif self.close_action == "exit":
+                self.footer_close_pref_btn.configure(text=self._t("footer_close_pref_exit"))
+                if not self.footer_close_pref_btn.winfo_ismapped():
+                    self.footer_close_pref_btn.pack(side="left", padx=(self._px(12), 0))
+            else:
+                self.footer_close_pref_btn.configure(text="")
+                self.footer_close_pref_btn.pack_forget()
+        if hasattr(self, "btn_reset_close_pref") and self.btn_reset_close_pref.winfo_exists():
+            self.btn_reset_close_pref.configure(state="normal" if self.close_action != "ask" else "disabled")
 
     def set_close_preference(self, action: str, persist: bool = True) -> None:
         norm = action if action in ("ask", "minimize", "exit") else "ask"
