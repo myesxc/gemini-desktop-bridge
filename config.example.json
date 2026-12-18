@@ -1,6 +1,6 @@
 {
   "tasks_root": "%USERPROFILE%\\.gemini\\tasks",
-  "accounts": ["user1"],
+  "accounts": ["*"],
   "policy": "ask",
   "close_action": "ask",
   "audit_retention_days": 180,
@@ -25,5 +25,6 @@
     "custom_policy": ""
   },
   "extra_roots": [],
+  "session_labels": {},
   "mcp_servers": {}
 }

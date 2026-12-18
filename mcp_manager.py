@@ -224,7 +224,7 @@ class _StdioConnection:
                 "params": {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.5.0"},
+                    "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.5.1"},
                 },
             }
         )
@@ -474,7 +474,7 @@ class _HttpConnection:
             "params": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.5.0"},
+                "clientInfo": {"name": "gemini-desktop-bridge", "version": "0.5.1"},
             },
         }
         try:

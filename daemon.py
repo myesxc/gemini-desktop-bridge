@@ -128,7 +128,7 @@ class BridgeDaemonService:
 
     def current_workspaces(self) -> List[Path]:
         tasks_root = Path(self.cfg.get("tasks_root") or (Path.home() / ".gemini" / "tasks"))
-        accounts = list(self.cfg.get("accounts") or ["user1"])
+        accounts = list(self.cfg.get("accounts") or ["*"])
         return list(bridge.discover_workspaces(tasks_root, accounts, self.test_workspace))
 
     def set_mcp_ui_listener(self, fn: Optional[Callable[[], None]]) -> None:
@@ -384,13 +384,25 @@ def main() -> int:
     loaded_cfg = bridge.load_config(config_path)
     merged: Dict[str, Any] = {
         "tasks_root": args.tasks_root,
-        "accounts": ["user1"],
+        "accounts": ["*"],
         "policy": "ask",
         "allowlist": [],
         "extra_roots": [],
         "audit_retention_days": audit_logger.DEFAULT_RETENTION_DAYS,
+        "session_labels": {},
     }
     merged.update(loaded_cfg)
+
+    # Seamlessly upgrade legacy single-user default ['user1'] to auto-discover all users ['*']
+    if (not args.account) and merged.get("accounts") == ["user1"] and not merged.get("accounts_explicit"):
+        merged["accounts"] = ["*"]
+        if config_path and not args.test_workspace:
+            try:
+                persisted = dict(loaded_cfg)
+                persisted["accounts"] = ["*"]
+                config_path.write_text(json.dumps(persisted, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
 
     if args.policy:
         merged["policy"] = args.policy

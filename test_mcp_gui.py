@@ -267,6 +267,7 @@ def test_gui_6tab_mcp_smoke(tmp_dir: Path, srv_script: Path) -> None:
     )
     root = tk.Tk()
     root.withdraw()
+    svc.mcp_mgr.probe_server("demo-stdio")
     app = gui_console.BridgeConsoleWindow(svc, root=root)
     app.refresh_all_views()
     check(len(app.nb.tabs()) == 7, "GUI console has 7 tabs including MCP Services and Audit Logs")
@@ -274,9 +275,26 @@ def test_gui_6tab_mcp_smoke(tmp_dir: Path, srv_script: Path) -> None:
     app.mcp_tree.selection_set("demo-stdio")
     app._on_mcp_tree_select()
     check(app.mcp_id_var.get() == "demo-stdio", "selecting MCP server populates editor form")
+    check(len(app.mcp_tool_cb["values"]) == 2, f"demo-stdio exposes 2 tools before search: {app.mcp_tool_cb['values']}")
+
+    # Verify MCP Tool Search filters both server list & tool inspector dropdown
+    app.mcp_tool_search_var.set("ping")
+    app.refresh_all_views()
+    check("demo-stdio" in app.mcp_tree.get_children(), "MCP tool search keeps server with matching tool")
+    check(
+        list(app.mcp_tool_cb["values"]) == ["test_ping"],
+        f"MCP tool search filters inspector dropdown to matching tool: {app.mcp_tool_cb['values']}",
+    )
+    app.mcp_tool_search_var.set("zz_no_such_tool")
+    app.refresh_all_views()
+    check(len(app.mcp_tree.get_children()) == 0, "MCP tool search hides servers with no matching tool")
+    app.mcp_tool_search_var.set("")
+    app.refresh_all_views()
+    check("demo-stdio" in app.mcp_tree.get_children(), "Clearing MCP tool search restores server list")
+
     root.update_idletasks()
     app._on_close()
-    print("[ok] GUI 6-tab MCP configuration & inspector constructed cleanly")
+    print("[ok] GUI 7-tab MCP configuration, tool search & inspector verified")
 
 
 def main() -> int:

@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,7 +48,7 @@ import mcp_stdio_client
 import policy_engine
 import workspace_resolver
 
-BRIDGE_VERSION = "0.5.0"
+BRIDGE_VERSION = "0.5.1"
 APP_NAME = "gemini-desktop-bridge"
 APP_TITLE = "Gemini Desktop Bridge"
 DATA_DIR_NAME = ".gemini-desktop-bridge"
@@ -790,15 +791,42 @@ def ensure_mcp_dirs(workspace: Path) -> None:
     (workspace / RES_REL).mkdir(parents=True, exist_ok=True)
 
 
-def discover_workspaces(tasks_root: Path, accounts: list, test_workspace=None):
+def _natural_sort_key(text: str):
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", str(text))]
+
+
+def discover_workspaces(tasks_root: Path, accounts: Optional[list] = None, test_workspace=None):
     if test_workspace:
         yield Path(os.path.expandvars(str(test_workspace))).expanduser().resolve()
         return
     resolved_root = Path(os.path.expandvars(str(tasks_root))).expanduser()
     if not resolved_root.is_dir():
         return
-    for account in accounts:
-        for chat_dir in sorted((resolved_root / account).glob("c_*")):
+
+    use_all = (not accounts) or any(str(a).strip().lower() in ("*", "all") for a in accounts)
+    if use_all:
+        try:
+            acct_dirs = [
+                p for p in resolved_root.iterdir()
+                if p.is_dir() and not p.name.startswith(".")
+            ]
+        except OSError:
+            acct_dirs = []
+        acct_dirs.sort(key=lambda p: _natural_sort_key(p.name))
+    else:
+        acct_dirs = []
+        seen = set()
+        for account in accounts:
+            name = str(account).strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            p = resolved_root / name
+            if p.is_dir():
+                acct_dirs.append(p)
+
+    for acct_dir in acct_dirs:
+        for chat_dir in sorted(acct_dir.glob("c_*"), key=lambda p: p.name):
             ws = chat_dir / "workspace"
             if ws.is_dir():
                 yield ws
@@ -843,7 +871,7 @@ def main() -> int:
 
     defaults = {
         "tasks_root": args.tasks_root,
-        "accounts": ["user1"],
+        "accounts": ["*"],
         "policy": "ask",
         "allowlist": [],
         "extra_roots": [],

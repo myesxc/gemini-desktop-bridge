@@ -119,11 +119,13 @@ class GeminiWorkspaceResolver:
         if not nodes:
             return []
 
-        # 1. Prefer node matching `alias == account` (e.g. "user1")
+        # 1. Prefer node matching `userAlias` or `alias` == account (e.g. "user1", "user2")
         ordered_nodes: List[Dict[str, Any]] = []
         if account:
+            acct_low = account.lower()
             for n in nodes:
-                if str(n.get("alias") or "").strip().lower() == account.lower():
+                node_alias = str(n.get("userAlias") or n.get("alias") or "").strip().lower()
+                if node_alias == acct_low:
                     ordered_nodes.append(n)
         for n in nodes:
             if n not in ordered_nodes:
@@ -157,6 +159,25 @@ class GeminiWorkspaceResolver:
             if p.is_dir():
                 return p.resolve()
         return Path(internal_workspace).resolve()
+
+
+def read_session_title(internal_workspace: Path) -> str:
+    """Read an auto-populated session title from `<ws>/.shell/meta.json` or `<ws>/.mcp/meta.json`."""
+    ws = Path(internal_workspace)
+    for rel in (Path(".shell") / "meta.json", Path(".mcp") / "meta.json"):
+        meta_file = ws / rel
+        try:
+            if not meta_file.is_file():
+                continue
+            data = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                for key in ("title", "session_name", "name"):
+                    val = str(data.get(key) or "").strip()
+                    if val:
+                        return val[:80]
+        except Exception:
+            continue
+    return ""
 
 
 DEFAULT_RESOLVER = GeminiWorkspaceResolver()

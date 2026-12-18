@@ -872,20 +872,39 @@ class BridgeConsoleWindow:
         sess_box = ttk.LabelFrame(self.tab_monitor, text=self._t("lf_sessions"))
         sess_box.pack(fill="x", pady=(0, self._px(8)))
 
-        cols = ("session_id", "workspace", "shell_mode", "pid", "backend")
+        s_search_bar = ttk.Frame(sess_box)
+        s_search_bar.pack(fill="x", pady=(0, 4))
+        ttk.Label(s_search_bar, text=self._t("lbl_sess_search")).pack(side="left", padx=(0, 6))
+        self.sess_search_var = tk.StringVar()
+        self.sess_search_entry = ttk.Entry(s_search_bar, textvariable=self.sess_search_var, width=32)
+        self.sess_search_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(
+            s_search_bar,
+            text=self._t("btn_clear_search"),
+            width=7,
+            command=lambda: self.sess_search_var.set(""),
+        ).pack(side="left")
+        self.sess_search_var.trace_add("write", lambda *_: self.mark_dirty())
+
+        cols = ("account", "session_id", "session_name", "workspace", "shell_mode", "pid", "backend")
         self.sess_tree = self._create_scrolled_treeview(sess_box, cols, height=5, expand=False, pady=(0, 4))
+        self.sess_tree.heading("account", text=self._t("col_account"))
         self.sess_tree.heading("session_id", text=self._t("col_session_id"))
+        self.sess_tree.heading("session_name", text=self._t("col_session_name"))
         self.sess_tree.heading("workspace", text=self._t("col_workspace_from_gemini"))
         self.sess_tree.heading("shell_mode", text=self._t("col_shell_mode"))
         self.sess_tree.heading("pid", text=self._t("col_pid"))
         self.sess_tree.heading("backend", text=self._t("col_backend"))
 
-        self.sess_tree.column("session_id", width=self._px(190), minwidth=self._px(175), stretch=False)
-        self.sess_tree.column("workspace", width=self._px(480), minwidth=self._px(260), stretch=True)
-        self.sess_tree.column("shell_mode", width=self._px(145), minwidth=self._px(130), stretch=False, anchor="center")
-        self.sess_tree.column("pid", width=self._px(76), minwidth=self._px(64), stretch=False, anchor="center")
-        self.sess_tree.column("backend", width=self._px(98), minwidth=self._px(86), stretch=False, anchor="center")
+        self.sess_tree.column("account", width=self._px(72), minwidth=self._px(64), stretch=False, anchor="center")
+        self.sess_tree.column("session_id", width=self._px(172), minwidth=self._px(158), stretch=False)
+        self.sess_tree.column("session_name", width=self._px(175), minwidth=self._px(120), stretch=False)
+        self.sess_tree.column("workspace", width=self._px(340), minwidth=self._px(210), stretch=True)
+        self.sess_tree.column("shell_mode", width=self._px(128), minwidth=self._px(115), stretch=False, anchor="center")
+        self.sess_tree.column("pid", width=self._px(66), minwidth=self._px(56), stretch=False, anchor="center")
+        self.sess_tree.column("backend", width=self._px(88), minwidth=self._px(78), stretch=False, anchor="center")
         self.sess_tree.bind("<<TreeviewSelect>>", self._on_session_selected)
+        self.sess_tree.bind("<Double-1>", lambda _ev: self._edit_selected_session_labels())
 
         self.sel_ws_var = tk.StringVar(value=self._t("ws_preview_hint"))
         ws_preview_lbl = tk.Label(
@@ -913,6 +932,9 @@ class BridgeConsoleWindow:
             side="left", padx=(0, 6)
         )
         ttk.Button(s_btns, text=self._t("btn_open_ws"), command=self._open_selected_workspace).pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Button(s_btns, text=self._t("btn_edit_names"), command=self._edit_selected_session_labels).pack(
             side="left", padx=(0, 6)
         )
 
@@ -1252,16 +1274,109 @@ class BridgeConsoleWindow:
             return None
         return Path(sel[0])
 
+    def get_session_label(self, account: str, sess_id: str, ws: Optional[Path] = None) -> str:
+        labels = self.daemon.cfg.get("session_labels") if isinstance(self.daemon.cfg, dict) else None
+        if isinstance(labels, dict):
+            if account:
+                val = labels.get(f"{account}/{sess_id}")
+                if val:
+                    return str(val).strip()
+            val2 = labels.get(sess_id)
+            if val2:
+                return str(val2).strip()
+        if ws is not None:
+            return workspace_resolver.read_session_title(ws)
+        return ""
+
+    def set_session_label(self, account: str, sess_id: str, session_name: str, persist: bool = True) -> None:
+        s_clean = (session_name or "").strip()
+        if isinstance(self.daemon.cfg, dict):
+            s_map = self.daemon.cfg.setdefault("session_labels", {})
+            s_key = f"{account}/{sess_id}" if account else sess_id
+            if s_clean:
+                s_map[s_key] = s_clean
+            else:
+                s_map.pop(s_key, None)
+                s_map.pop(sess_id, None)
+        if persist and self.daemon.config_path:
+            cfg_path: Path = self.daemon.config_path
+            try:
+                existing: Dict[str, Any] = {}
+                if cfg_path.is_file():
+                    existing = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(self.daemon.cfg, dict):
+                    existing["session_labels"] = dict(self.daemon.cfg.get("session_labels") or {})
+                tmp = cfg_path.with_name(cfg_path.name + ".tmp")
+                tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(cfg_path)
+            except Exception:
+                pass
+        self.enqueue_log(
+            self._t(
+                "log_names_updated",
+                account=account or "-",
+                sid=sess_id,
+                sname=s_clean or "-",
+            )
+        )
+        self.mark_dirty()
+
+    def _edit_selected_session_labels(self) -> None:
+        ws = self._selected_workspace()
+        if not ws:
+            messagebox.showinfo(self._t("dlg_info"), self._t("dlg_pick_session"))
+            return
+        sess_id, account = workspace_resolver.extract_session_info(ws)
+        dlg = tk.Toplevel(self.root)
+        dlg.title(self._t("dlg_edit_names_title"))
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        s_var = tk.StringVar(value=self.get_session_label(account, sess_id, ws=ws))
+
+        ttk.Label(frm, text=self._t("dlg_edit_names_session", account=account or "-", sid=sess_id)).grid(
+            row=0, column=0, sticky="w", pady=(0, 8), padx=(0, 8)
+        )
+        s_ent = ttk.Entry(frm, textvariable=s_var, width=36)
+        s_ent.grid(row=0, column=1, sticky="ew", pady=(0, 8))
+
+        hint_lbl = ttk.Label(frm, text=self._t("dlg_edit_names_hint"), wraplength=self._px(420), foreground="#64748b")
+        hint_lbl.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        def _do_save(_ev=None) -> None:
+            self.set_session_label(account, sess_id, s_var.get(), persist=True)
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=2, column=0, columnspan=2, sticky="e")
+        ttk.Button(btns, text=self._t("dlg_cancel"), command=dlg.destroy).pack(side="right")
+        ttk.Button(btns, text=self._t("dlg_save"), command=_do_save).pack(side="right", padx=(0, 8))
+
+        dlg.bind("<Return>", _do_save)
+        dlg.bind("<Escape>", lambda _ev: dlg.destroy())
+        s_ent.focus_set()
+        dlg.update_idletasks()
+        px = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - dlg.winfo_reqwidth()) // 2)
+        py = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - dlg.winfo_reqheight()) // 2)
+        dlg.geometry(f"+{px}+{py}")
+
     def _on_session_selected(self, _ev=None) -> None:
         ws = self._selected_workspace()
         if not ws:
             return
-        sess_id, _ = workspace_resolver.extract_session_info(ws)
+        sess_id, account = workspace_resolver.extract_session_info(ws)
+        s_name = self.get_session_label(account, sess_id, ws=ws)
+        acct_disp = account or "-"
+        sid_disp = f"{sess_id} ({s_name})" if s_name else sess_id
         disp_ws = self.engine.ws_resolver.format_display_workspace(ws)
         if disp_ws:
-            self.sel_ws_var.set(self._t("ws_preview_bound", sid=sess_id, ws=disp_ws))
+            self.sel_ws_var.set(self._t("ws_preview_bound", acct=acct_disp, sid=sid_disp, ws=disp_ws))
         else:
-            self.sel_ws_var.set(self._t("ws_preview_unbound", sid=sess_id))
+            self.sel_ws_var.set(self._t("ws_preview_unbound", acct=acct_disp, sid=sid_disp))
 
     def _interrupt_selected_session(self) -> None:
         ws = self._selected_workspace()
@@ -1504,6 +1619,20 @@ class BridgeConsoleWindow:
         ttk.Button(top_bar, text=self._t("btn_mcp_json"), command=self._mcp_open_json_import_modal).pack(
             side="left", padx=(0, 6)
         )
+
+        mcp_search_bar = ttk.Frame(self.tab_mcp)
+        mcp_search_bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(mcp_search_bar, text=self._t("lbl_mcp_search")).pack(side="left", padx=(0, 6))
+        self.mcp_tool_search_var = tk.StringVar()
+        self.mcp_tool_search_entry = ttk.Entry(mcp_search_bar, textvariable=self.mcp_tool_search_var, width=36)
+        self.mcp_tool_search_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(
+            mcp_search_bar,
+            text=self._t("btn_clear_search"),
+            width=7,
+            command=lambda: self.mcp_tool_search_var.set(""),
+        ).pack(side="left")
+        self.mcp_tool_search_var.trace_add("write", lambda *_: self._on_mcp_search_changed())
 
         cols = ("status", "id", "transport", "approval", "conn_mode", "probe")
         self.mcp_tree = self._create_scrolled_treeview(self.tab_mcp, cols, height=5, expand=False, pady=(0, 8))
@@ -1752,12 +1881,26 @@ class BridgeConsoleWindow:
         self._sync_mcp_transport_frames()
         self._populate_inspector_for_server(sid)
 
+    def _on_mcp_search_changed(self) -> None:
+        self.mark_dirty()
+        sel = self.mcp_tree.selection()
+        if sel:
+            self._populate_inspector_for_server(sel[0])
+
     def _populate_inspector_for_server(self, server_id: str) -> None:
         snaps = {s["config"]["id"]: s for s in self.mcp_mgr.snapshot()}
         item = snaps.get(server_id)
         tools = (item["runtime"].get("tools") if item else None) or []
         self._current_mcp_tools = list(tools)
-        names = [t["name"] for t in tools]
+        q = self.mcp_tool_search_var.get().strip().lower() if hasattr(self, "mcp_tool_search_var") else ""
+        if q:
+            filtered = [
+                t for t in tools
+                if q in str(t.get("name") or "").lower() or q in str(t.get("description") or "").lower()
+            ]
+        else:
+            filtered = list(tools)
+        names = [t["name"] for t in filtered]
         self.mcp_tool_cb["values"] = names
         if names:
             if self.mcp_tool_var.get() not in names:
@@ -1765,7 +1908,10 @@ class BridgeConsoleWindow:
             self._on_mcp_tool_selected()
         else:
             self.mcp_tool_var.set("")
-            self.mcp_tool_desc_var.set(self._t("mcp_insp_unprobed", sid=server_id))
+            if tools and q:
+                self.mcp_tool_desc_var.set(self._t("mcp_search_no_match", q=q))
+            else:
+                self.mcp_tool_desc_var.set(self._t("mcp_insp_unprobed", sid=server_id))
 
     def _on_mcp_tool_selected(self, _ev=None) -> None:
         tname = self.mcp_tool_var.get()
@@ -2262,23 +2408,33 @@ class BridgeConsoleWindow:
         if self.tray is not None:
             self.tray.update_tooltip()
 
-        # 2. Sessions table
+        # 2. Sessions table (filtered by session name search)
         selected_ws = self._selected_workspace()
+        sess_q = self.sess_search_var.get().strip().lower() if hasattr(self, "sess_search_var") else ""
         for item in self.sess_tree.get_children():
             self.sess_tree.delete(item)
-        for idx, ws in enumerate(ws_list):
+        row_idx = 0
+        for ws in ws_list:
             ws_s = str(ws)
-            sess_id, _ = workspace_resolver.extract_session_info(ws)
+            sess_id, account = workspace_resolver.extract_session_info(ws)
+            session_name = self.get_session_label(account, sess_id, ws=ws)
             disp_ws = self.engine.ws_resolver.format_display_workspace(ws)
+            if sess_q:
+                haystack = f"{session_name} {sess_id} {account} {disp_ws}".lower()
+                if sess_q not in haystack:
+                    continue
             info = sess_map.get(ws_s)
-            row_tag = "odd" if idx % 2 else "even"
+            row_tag = "odd" if row_idx % 2 else "even"
+            row_idx += 1
             self.sess_tree.insert(
                 "",
                 "end",
                 iid=ws_s,
                 tags=(row_tag,),
                 values=(
+                    account or "-",
                     sess_id,
+                    session_name,
                     disp_ws,
                     info["mode"] if info else self._t("mode_idle"),
                     info["pid"] or "-" if info else "-",
@@ -2384,16 +2540,32 @@ class BridgeConsoleWindow:
                 ),
             )
 
-        # 7. MCP servers table
+        # 7. MCP servers table (filtered by MCP tool / server search)
         mcp_snaps = self.mcp_mgr.snapshot()
         self.nb.tab(self.tab_mcp, text=self._t("tab_mcp", n=len(mcp_snaps)))
+        mcp_q = self.mcp_tool_search_var.get().strip().lower() if hasattr(self, "mcp_tool_search_var") else ""
         mcp_sel = set(self.mcp_tree.selection())
         for item in self.mcp_tree.get_children():
             self.mcp_tree.delete(item)
-        for idx, s in enumerate(mcp_snaps):
+        m_idx = 0
+        for s in mcp_snaps:
             cfg_s = s["config"]
             rt_s = s["runtime"]
             sid = cfg_s["id"]
+            tools_all = rt_s.get("tools") or []
+            matched_tools = []
+            if mcp_q:
+                matched_tools = [
+                    t for t in tools_all
+                    if mcp_q in str(t.get("name") or "").lower()
+                    or mcp_q in str(t.get("description") or "").lower()
+                ]
+                srv_match = (
+                    mcp_q in sid.lower()
+                    or mcp_q in str(cfg_s.get("description") or "").lower()
+                )
+                if not srv_match and not matched_tools:
+                    continue
             st_txt = self._t("mcp_st_on") if cfg_s.get("enabled", True) else self._t("mcp_st_off")
             appr_txt = (
                 self._t("mcp_appr_trusted_short")
@@ -2410,10 +2582,11 @@ class BridgeConsoleWindow:
                 )
             rt_state = rt_s.get("status", "idle")
             if rt_state == "ready":
-                t_names = ", ".join(t["name"] for t in (rt_s.get("tools") or [])[:4])
+                shown_tools = matched_tools if (mcp_q and matched_tools) else tools_all
+                t_names = ", ".join(t["name"] for t in shown_tools[:4])
                 probe_txt = self._t(
                     "mcp_probe_ready",
-                    n=len(rt_s.get("tools") or []),
+                    n=len(tools_all),
                     ms=rt_s.get("latency_ms", 0),
                     names=t_names,
                 )
@@ -2427,11 +2600,14 @@ class BridgeConsoleWindow:
                 "",
                 "end",
                 iid=sid,
-                tags=("odd" if idx % 2 else "even",),
+                tags=("odd" if m_idx % 2 else "even",),
                 values=(st_txt, sid, cfg_s["transport"], appr_txt, conn_txt, probe_txt),
             )
+            m_idx += 1
             if sid in mcp_sel:
                 self.mcp_tree.selection_add(sid)
+        if self.mcp_tree.selection():
+            self._populate_inspector_for_server(self.mcp_tree.selection()[0])
 
         # 8. Audit Logs tab (lazy refresh only when dirty)
         self.refresh_audit_view(force=False)

@@ -403,54 +403,130 @@ def test_gemini_connected_folders_resolution() -> None:
     tasks_root = base / "tasks"
     ws_bound = tasks_root / "user1" / "c_1111aaaa" / "workspace"
     ws_empty = tasks_root / "user1" / "c_2222bbbb" / "workspace"
+    ws_user2 = tasks_root / "user2" / "c_3333cccc" / "workspace"
+    ws_user10 = tasks_root / "user10" / "c_4444dddd" / "workspace"
     real_proj = base / "real_project_dir"
+    user2_proj = base / "user2_project_dir"
     ws_bound.mkdir(parents=True)
     ws_empty.mkdir(parents=True)
+    ws_user2.mkdir(parents=True)
+    ws_user10.mkdir(parents=True)
     real_proj.mkdir(parents=True)
+    user2_proj.mkdir(parents=True)
     (real_proj / "hello.txt").write_text("from-real-workspace", encoding="utf-8")
 
     cf_file = base / "connected_folders.json"
     cf_file.write_text(
         json.dumps(
             {
-                "users": {
-                    "acct-1": {
-                        "alias": "user1",
+                "version": 1,
+                "accounts": {
+                    "acct-hash-1": {
+                        "userAlias": "user1",
                         "mounted": [str(real_proj)],
                         "byChat": {
                             "c_1111aaaa": [str(real_proj)],
                         },
-                    }
-                }
+                    },
+                    "acct-hash-2": {
+                        "userAlias": "user2",
+                        "mounted": [str(user2_proj)],
+                        "byChat": {
+                            "c_3333cccc": [str(user2_proj)],
+                        },
+                    },
+                },
             },
             ensure_ascii=False,
         ),
         encoding="utf-8",
     )
 
+    # Verify multi-user auto-discovery (accounts=["*"]) finds user1, user2, user10 in natural order
+    discovered = list(bridge.discover_workspaces(tasks_root, ["*"]))
+    discovered_accts = [workspace_resolver.extract_session_info(w)[1] for w in discovered]
+    check(
+        discovered_accts == ["user1", "user1", "user2", "user10"],
+        f"auto-discovery finds all users in natural order, got {discovered_accts}",
+    )
+
     resolver = workspace_resolver.GeminiWorkspaceResolver(cf_file)
     check(workspace_resolver.extract_session_info(ws_bound) == ("c_1111aaaa", "user1"), "extracts session_id `c_1111aaaa`")
     check(resolver.format_display_workspace(ws_bound) == str(real_proj), "bound chat resolves real Gemini workspace path")
     check(resolver.format_display_workspace(ws_empty) == "", "unbound chat formats workspace path as empty string")
+    check(resolver.format_display_workspace(ws_user2) == str(user2_proj), "user2 chat resolves real Gemini workspace path via userAlias")
 
     # Verify bridge read_file & run_command treat configured folder as allowed root & default cwd
-    cfg = {"tasks_root": str(tasks_root), "accounts": ["user1"], "policy": "ask", "connected_folders_path": str(cf_file)}
+    cfg_path = base / "data" / "config.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = {"tasks_root": str(tasks_root), "accounts": ["*"], "policy": "ask", "connected_folders_path": str(cf_file)}
     rf = bridge.tool_read_file(ws_bound, {"path": "hello.txt"}, cfg)
     check(rf["content"] == "from-real-workspace", "read_file resolves relative path inside Gemini-selected workspace")
     rc = bridge.tool_run_command(ws_bound, {"command": "cd"}, cfg=cfg)
     check(str(real_proj).lower() in rc["stdout"].lower(), "run_command defaults cwd to Gemini-selected workspace")
 
-    # Verify GUI displays `c_*` in Session ID column and real folder (or empty `""`) in Workspace Path column
-    svc = daemon.BridgeDaemonService(cfg=cfg, data_dir=tasks_root.parent / "data", quiet=True)
+    # Seed an automatic session title via `.shell/meta.json` for user1 bound chat
+    (ws_bound / ".shell").mkdir(parents=True, exist_ok=True)
+    (ws_bound / ".shell" / "meta.json").write_text(
+        json.dumps({"title": "Auto Build Task"}, ensure_ascii=False), encoding="utf-8"
+    )
+
+    # Verify GUI displays all users in one unified 7-column table (account, session_id, session_name, workspace, ...)
+    svc = daemon.BridgeDaemonService(cfg=cfg, config_path=cfg_path, data_dir=cfg_path.parent, quiet=True)
     root = tk.Tk()
     root.withdraw()
     app = gui_console.BridgeConsoleWindow(svc, root=root)
     app.refresh_all_views()
 
-    vals_bound = app.sess_tree.item(str(ws_bound.resolve()), "values")
-    vals_empty = app.sess_tree.item(str(ws_empty.resolve()), "values")
-    check(vals_bound[0] == "c_1111aaaa" and vals_bound[1] == str(real_proj), "GUI row for bound chat shows c_* and real workspace")
-    check(vals_empty[0] == "c_2222bbbb" and vals_empty[1] == "", "GUI row for unbound chat shows c_* and empty workspace")
+    check(
+        tuple(app.sess_tree["columns"]) == ("account", "session_id", "session_name", "workspace", "shell_mode", "pid", "backend"),
+        f"Session tree has 7 columns without user_name: {app.sess_tree['columns']}",
+    )
+    vals_bound = app.sess_tree.item(str(ws_bound), "values")
+    vals_empty = app.sess_tree.item(str(ws_empty), "values")
+    vals_u2 = app.sess_tree.item(str(ws_user2), "values")
+    check(
+        vals_bound[0] == "user1"
+        and vals_bound[1] == "c_1111aaaa"
+        and vals_bound[2] == "Auto Build Task"
+        and vals_bound[3] == str(real_proj),
+        f"GUI row for user1 bound chat shows account, c_*, auto meta.json title & workspace: {vals_bound}",
+    )
+    check(
+        vals_empty[0] == "user1" and vals_empty[1] == "c_2222bbbb" and vals_empty[3] == "",
+        f"GUI row for user1 unbound chat shows account, c_* and empty workspace: {vals_empty}",
+    )
+    check(
+        vals_u2[0] == "user2" and vals_u2[1] == "c_3333cccc" and vals_u2[3] == str(user2_proj),
+        f"GUI row for user2 chat appears in unified session list: {vals_u2}",
+    )
+
+    # Verify editable Session Name persistence & live Session Name Search
+    app.set_session_label("user2", "c_3333cccc", "Refactor Task", persist=True)
+    app.refresh_all_views()
+    vals_u2_named = app.sess_tree.item(str(ws_user2), "values")
+    check(vals_u2_named[2] == "Refactor Task", f"GUI displays saved session_name: {vals_u2_named}")
+    saved_labels = json.loads(cfg_path.read_text(encoding="utf-8"))
+    check(
+        saved_labels.get("session_labels", {}).get("user2/c_3333cccc") == "Refactor Task",
+        "session_labels persisted to config.json",
+    )
+
+    app.sess_search_var.set("Refactor")
+    app.refresh_all_views()
+    check(
+        list(app.sess_tree.get_children()) == [str(ws_user2)],
+        f"Session name search filters to matching row only: {app.sess_tree.get_children()}",
+    )
+    app.sess_search_var.set("Auto Build")
+    app.refresh_all_views()
+    check(
+        list(app.sess_tree.get_children()) == [str(ws_bound)],
+        f"Session name search matches auto meta.json title: {app.sess_tree.get_children()}",
+    )
+    app.sess_search_var.set("")
+    app.refresh_all_views()
+    check(len(app.sess_tree.get_children()) == 4, "Clearing session name search restores all 4 sessions")
     app._on_close()
 
 

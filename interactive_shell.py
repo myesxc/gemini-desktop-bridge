@@ -989,7 +989,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def iter_workspaces(args) -> list:
     tasks_root = Path(args.tasks_root)
-    accounts = list(args.account) or ["user1"]
+    accounts = list(args.account) or ["*"]
     test_ws = args.test_workspace or None
     return list(bridge.discover_workspaces(tasks_root, accounts, test_ws))
 
@@ -1042,7 +1042,7 @@ def main() -> int:
             return 0
         if not args.quiet:
             print("[shell] version=%s policy=%s shell=%s" % (bridge.BRIDGE_VERSION, args.policy or "ask", args.shell))
-            print("[shell] tasks_root=%s accounts=%s" % (args.tasks_root, list(args.account) or ["user1"]))
+            print("[shell] tasks_root=%s accounts=%s" % (args.tasks_root, list(args.account) or ["*"]))
 
     if args.once:
         ws_list = iter_workspaces(args)
@@ -1060,7 +1060,7 @@ def main() -> int:
 
     if not args.quiet:
         print("[shell] version=%s policy=%s shell=%s" % (bridge.BRIDGE_VERSION, args.policy or "ask", args.shell))
-        print("[shell] tasks_root=%s accounts=%s" % (args.tasks_root, list(args.account) or ["user1"]))
+        print("[shell] tasks_root=%s accounts=%s" % (args.tasks_root, list(args.account) or ["*"]))
     last_activity = time.time()
     while True:
         busy = False
