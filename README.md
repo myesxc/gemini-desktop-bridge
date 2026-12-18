@@ -118,3 +118,7 @@ gemini-desktop-bridge/
   README.zh-CN.md         # Simplified Chinese documentation
   LICENSE                 # MIT License
 ```
+
+## Friendly Links
+
+- [LINUX DO](https://linux.do/) — Where possible begins. 真诚、友善、团结、专业，共建你我引以为荣之社区。
