@@ -2,6 +2,8 @@
 
 [English](README.md) | **简体中文**
 
+> **免责声明**：本项目为**非官方、独立的第三方开源项目**，与 Google LLC 无任何关联，亦未获得其认可或赞助。“Gemini” 为 Google LLC 的商标。请用户自行评估并在遵守相关服务条款的前提下于本机使用。
+
 专为 Windows 端 **Gemini Desktop** 打造的统一本地伴生守护服务（**双协议 MCP 桥接 + 持久化 ConPTY 交互终端 + 四层安全审批控制台**）。
 
 由于 Gemini 桌面端会话未直接暴露无沙箱的本地终端与自定义 `stdio` / `Streamable HTTP` MCP 连接，**Gemini Desktop Bridge** 通过单进程守护架构（`daemon.py` / 独立无依赖单文件 `GeminiDesktopBridge.exe`）将会话侧信道目录（`%USERPROFILE%\.gemini\tasks\<account>\c_<chatId>\workspace`）转化为高速本地双通道总线（`.mcp` + `.shell`），并自动关联你在 Gemini 桌面端为各会话选定的真实项目工作区。

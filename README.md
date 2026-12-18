@@ -2,6 +2,8 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+> **Disclaimer**: This is an **unofficial, independent third-party open-source project**. It is not affiliated with, endorsed by, or sponsored by Google LLC. "Gemini" is a trademark of Google LLC. Use at your own discretion in accordance with applicable terms of service.
+
 A unified local companion daemon for **Gemini Desktop** on Windows — providing **Dual-Transport MCP Bridging (`stdio` + `Streamable HTTP`)**, **Persistent Windows ConPTY Interactive Shell Sessions**, and a **4-Layer Command Security Console**.
 
 Because Gemini Desktop sessions do not natively expose unsandboxed local shell execution or custom `stdio` / `Streamable HTTP` MCP servers, **Gemini Desktop Bridge** turns Gemini's per-conversation workspace side-channel (`%USERPROFILE%\.gemini\tasks\<account>\c_<chatId>\workspace`) into a fast, single-process bidirectional bus (`.mcp` + `.shell`), while automatically binding each `c_*` conversation to the real project folders you connect in Gemini Desktop.
