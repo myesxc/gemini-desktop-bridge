@@ -16,6 +16,8 @@ Fail-Safe Security Principles:
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -105,34 +107,90 @@ def _normalize_anthropic_messages_url(base_url: str) -> str:
     return u + "/v1/messages"
 
 
+def _is_private_or_local_host(url: str) -> bool:
+    """Return True for localhost / loopback / RFC1918 private LAN / link-local endpoints."""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def _build_opener(url: str, bypass_proxy: bool = False) -> urllib.request.OpenerDirector:
+    handlers: List[Any] = []
+    if bypass_proxy:
+        handlers.append(urllib.request.ProxyHandler({}))
+    scheme = (urllib.parse.urlparse(url).scheme or "").lower()
+    if scheme == "https":
+        handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    return urllib.request.build_opener(*handlers)
+
+
 def _http_json_request(
     url: str,
     method: str = "POST",
     headers: Optional[Dict[str, str]] = None,
     payload: Optional[Dict[str, Any]] = None,
     timeout_s: float = 15.0,
+    retries: int = 1,
 ) -> Dict[str, Any]:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    req_headers = {"Accept": "application/json", "User-Agent": "gemini-desktop-bridge/0.4"}
+    req_headers = {
+        "Accept": "application/json",
+        "Connection": "close",
+        "User-Agent": "gemini-desktop-bridge/0.5.1",
+    }
     if body is not None:
         req_headers["Content-Type"] = "application/json; charset=utf-8"
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
-    ctx = ssl.create_default_context()
-    try:
-        with urllib.request.urlopen(req, timeout=max(2.0, timeout_s), context=ctx) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw) if raw.strip() else {}
-    except urllib.error.HTTPError as exc:
-        err_body = ""
+
+    eff_timeout = max(2.0, float(timeout_s))
+    is_private = _is_private_or_local_host(url)
+    total_attempts = max(1, 1 + max(0, int(retries)))
+    last_exc: Optional[Exception] = None
+
+    for attempt in range(total_attempts):
+        # Always bypass system/env proxy for local & private LAN endpoints (e.g. 10.x / 192.168.x / 127.0.0.1).
+        # For public endpoints, fall back to direct connection on retry in case a stale/dead proxy broke connectivity.
+        bypass_proxy = is_private or (attempt > 0)
+        req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+        opener = _build_opener(url, bypass_proxy=bypass_proxy)
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:300]
-        except Exception:
-            pass
-        raise RuntimeError(f"HTTP {exc.code}: {err_body or exc.reason}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"网络连接失败: {exc.reason}") from exc
+            with opener.open(req, timeout=eff_timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            # Retry once on transient upstream 502/503/504 errors; never retry 4xx.
+            if exc.code in (502, 503, 504) and attempt + 1 < total_attempts:
+                last_exc = RuntimeError(f"HTTP {exc.code}: {err_body or exc.reason}")
+                time.sleep(0.4)
+                continue
+            raise RuntimeError(f"HTTP {exc.code}: {err_body or exc.reason}") from exc
+        except urllib.error.URLError as exc:
+            last_exc = RuntimeError(f"网络连接失败: {exc.reason}")
+        except TimeoutError as exc:
+            last_exc = RuntimeError(f"请求超时 ({eff_timeout:.0f}s): {exc}")
+        except (http.client.HTTPException, ssl.SSLError, ConnectionError, OSError) as exc:
+            last_exc = RuntimeError(f"连接异常 ({type(exc).__name__}): {exc}")
+
+        if attempt + 1 < total_attempts:
+            time.sleep(0.4)
+
+    raise last_exc if last_exc is not None else RuntimeError("网络连接失败")
 
 
 class AutoReviewer:
@@ -295,8 +353,8 @@ class AutoReviewer:
             model = self.model or "gpt-4o-mini"
             timeout_s = self.timeout_s
         api_key = self.resolve_api_key()
-        # Local endpoints like Ollama (127.0.0.1 / localhost) may not need an API key
-        is_local = any(h in (base_url or "") for h in ("127.0.0.1", "localhost"))
+        # Local / private LAN endpoints (e.g. Ollama / vLLM) may not require an API key
+        is_local = _is_private_or_local_host(base_url or "")
         if not api_key and not is_local:
             raise RuntimeError("未配置代我审核 API Key")
 

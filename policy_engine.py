@@ -1430,6 +1430,7 @@ class PolicyEngine:
                 self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)
                 return v
             escalation_note = f"🤖 代我审核转交人工 ({model_str}): {reason_str}"
+            self._emit_log(f"[guard] AI auto-review escalated ({model_str}) [{sess_id}]: {reason_str}")
 
         # Step 5: Graphical Approval Popup (if GUI presenter registered)
         with self._lock:
@@ -1473,16 +1474,22 @@ class PolicyEngine:
                 with self._lock:
                     self._pending_tickets.pop(ticket.ticket_id, None)
                 self._notify_change()
-                v = ApprovalVerdict(False, "human", f"图形化审批超时 ({int(timeout_s)}s)，已自动拒绝", risk_level=risk_lv)
+                timeout_reason = f"图形化审批超时 ({int(timeout_s)}s)，已自动拒绝"
+                if escalation_note:
+                    timeout_reason = f"{timeout_reason} | {escalation_note}"
+                v = ApprovalVerdict(False, "human", timeout_reason, risk_level=risk_lv)
                 self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)
                 return v
 
             approved = bool(ticket.decision.get("approved"))
             scope = ticket.decision.get("scope", "once")
+            human_reason = f"人工审批{'通过' if approved else '拒绝'} (粒度: {scope})"
+            if escalation_note:
+                human_reason = f"{human_reason} | {escalation_note}"
             v = ApprovalVerdict(
                 approved,
                 "human",
-                f"人工审批{'通过' if approved else '拒绝'} (粒度: {scope})",
+                human_reason,
                 risk_level=risk_lv,
             )
             self._record_audit(source, workspace, command, v, tool=tool, cwd=eff_cwd)

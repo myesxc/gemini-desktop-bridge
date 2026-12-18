@@ -645,6 +645,72 @@ def test_audit_logs_and_data_dir_migration() -> None:
     app._on_close()
 
 
+def test_auto_review_proxy_bypass_and_retry() -> None:
+    import http.client
+    import io
+    import urllib.error
+
+    # 1. Private/local host detection
+    check(auto_reviewer._is_private_or_local_host("http://" + "10.0.0.10:8002/v1"), "10.x is private")
+    check(auto_reviewer._is_private_or_local_host("http://" + "192.168.1.50:11434/v1"), "192.168.x is private")
+    check(auto_reviewer._is_private_or_local_host("http://" + "172.16.0.5:8000/v1"), "172.16.x is private")
+    check(auto_reviewer._is_private_or_local_host("http://" + "127.0.0.1:11434/v1"), "127.0.0.1 is local")
+    check(auto_reviewer._is_private_or_local_host("http://" + "localhost:8000/v1"), "localhost is local")
+    check(not auto_reviewer._is_private_or_local_host("https://" + "example.com/v1"), "example.com is public")
+
+    # 2. Private URL always bypasses proxy, and retries once on transient RemoteDisconnected
+    orig_build = auto_reviewer._build_opener
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+        def read(self) -> bytes:
+            return self._body
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    class _FlakyOpener:
+        def __init__(self, bypass: bool, fail_first: bool = True, http_err: int = 0):
+            self.bypass = bypass
+            self.fail_first = fail_first
+            self.http_err = http_err
+        def open(self, req, timeout=15.0):
+            calls.append((req.full_url, self.bypass, req.get_header("Connection")))
+            if self.http_err:
+                raise urllib.error.HTTPError(req.full_url, self.http_err, "Unauthorized", {}, io.BytesIO(b"bad key"))
+            if self.fail_first and len(calls) == 1:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            return _FakeResp(b'{"ok": true}')
+
+    try:
+        auto_reviewer._build_opener = lambda url, bypass_proxy=False: _FlakyOpener(bypass_proxy, fail_first=True)
+        res = auto_reviewer._http_json_request("http://" + "10.0.0.10:8002/v1/models", method="GET", retries=1)
+        check(res == {"ok": True}, f"expected retry success, got {res}")
+        check(len(calls) == 2 and calls[0][1] is True and calls[1][1] is True, f"private URL must always bypass proxy: {calls}")
+        check(calls[0][2] == "close", f"expected Connection: close header, got {calls[0][2]}")
+
+        # 3. Public URL tries default proxy first, then falls back to direct on retry
+        calls.clear()
+        res2 = auto_reviewer._http_json_request("https://" + "example.com/v1/models", method="GET", retries=1)
+        check(res2 == {"ok": True}, "public URL retry fallback succeeds")
+        check(len(calls) == 2 and calls[0][1] is False and calls[1][1] is True, f"public URL should fallback to direct on retry: {calls}")
+
+        # 4. HTTP 401 does NOT retry
+        calls.clear()
+        auto_reviewer._build_opener = lambda url, bypass_proxy=False: _FlakyOpener(bypass_proxy, fail_first=False, http_err=401)
+        failed_401 = False
+        try:
+            auto_reviewer._http_json_request("https://" + "example.com/v1/models", method="GET", retries=1)
+        except RuntimeError as exc:
+            failed_401 = "HTTP 401" in str(exc)
+        check(failed_401 and len(calls) == 1, f"HTTP 401 must fail immediately without retry: {calls}")
+    finally:
+        auto_reviewer._build_opener = orig_build
+
+
 def main() -> int:
     tmp_ws = ROOT / "test" / "policy_unit_ws"
     shutil.rmtree(tmp_ws, ignore_errors=True)
@@ -653,6 +719,7 @@ def main() -> int:
     test_redlines_and_anti_bypass()
     test_whitelist_and_banned_prefixes()
     test_auto_review_and_human_ticket(tmp_ws)
+    test_auto_review_proxy_bypass_and_retry()
     test_unified_daemon_single_process()
     test_gui_smoke()
     test_gemini_connected_folders_resolution()

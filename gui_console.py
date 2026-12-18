@@ -528,6 +528,7 @@ class BridgeConsoleWindow:
                 pass
 
         self._log_queue: "queue.Queue[str]" = queue.Queue()
+        self._ui_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
         self._dirty_state = True
         self._closing = False
         self._current_mcp_tools: List[Dict[str, Any]] = []
@@ -547,10 +548,10 @@ class BridgeConsoleWindow:
             self.tray = tray_icon.SystemTrayIcon(
                 tooltip_getter=self._build_tray_tooltip,
                 menu_labels_getter=self._build_tray_menu_labels,
-                on_open=lambda: self.root.after(0, self.restore_from_tray),
-                on_toggle_pause=lambda: self.root.after(0, self._toggle_pause),
-                on_reset_close_pref=lambda: self.root.after(0, self.reset_close_preference),
-                on_exit=lambda: self.root.after(0, self.quit_app),
+                on_open=lambda: self._post_ui(self.restore_from_tray),
+                on_toggle_pause=lambda: self._post_ui(self._toggle_pause),
+                on_reset_close_pref=lambda: self._post_ui(self.reset_close_preference),
+                on_exit=lambda: self._post_ui(self.quit_app),
             )
             self.tray.start()
 
@@ -1567,6 +1568,10 @@ class BridgeConsoleWindow:
         self.ar_status_var.set(self._t("ar_saved"))
         self.enqueue_log(self._t("log_ar_saved", mode=self.reviewer.mode, model=self.reviewer.model))
 
+    def _post_ui(self, fn: Callable[[], None]) -> None:
+        """Thread-safe dispatch to the Tk main thread (avoids cross-thread root.after hangs)."""
+        self._ui_queue.put(fn)
+
     def _fetch_models_async(self) -> None:
         self._apply_ar_form_to_reviewer()
         self.ar_status_var.set(self._t("ar_fetching"))
@@ -1574,9 +1579,12 @@ class BridgeConsoleWindow:
         def _worker() -> None:
             try:
                 models = self.reviewer.fetch_models()
-                self.root.after(0, lambda: self._on_models_fetched(True, models, ""))
+                self.enqueue_log(f"[auto_review] fetched {len(models)} model(s)")
+                self._post_ui(lambda m=models: self._on_models_fetched(True, m, ""))
             except Exception as exc:
-                self.root.after(0, lambda e=str(exc): self._on_models_fetched(False, [], e))
+                err_msg = str(exc)
+                self.enqueue_log(f"[auto_review] fetch_models failed: {err_msg}")
+                self._post_ui(lambda e=err_msg: self._on_models_fetched(False, [], e))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1595,7 +1603,8 @@ class BridgeConsoleWindow:
 
         def _worker() -> None:
             ok, msg = self.reviewer.test_connection()
-            self.root.after(0, lambda: self.ar_status_var.set(("✓ " if ok else "✕ ") + msg[:95]))
+            self.enqueue_log(f"[auto_review] test_connection: {msg}")
+            self._post_ui(lambda o=ok, m=msg: self.ar_status_var.set(("✓ " if o else "✕ ") + m[:95]))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2004,7 +2013,7 @@ class BridgeConsoleWindow:
             else:
                 msg = self._t("mcp_probe_fail", sid=server_id, err=res["error"][:90])
             self.enqueue_log(f"[mcp] {msg}")
-            self.root.after(0, lambda: self._after_probe_ui(server_id, msg))
+            self._post_ui(lambda sid=server_id, m=msg: self._after_probe_ui(sid, m))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -2144,8 +2153,8 @@ class BridgeConsoleWindow:
                     )
                 except Exception:
                     pass
-            self.root.after(
-                0, lambda p=pretty: (self.mcp_call_out_txt.delete("1.0", "end"), self.mcp_call_out_txt.insert("1.0", p))
+            self._post_ui(
+                lambda p=pretty: (self.mcp_call_out_txt.delete("1.0", "end"), self.mcp_call_out_txt.insert("1.0", p))
             )
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -2347,6 +2356,18 @@ class BridgeConsoleWindow:
     def _periodic_tick(self) -> None:
         if self._closing:
             return
+        # Drain thread-safe UI callbacks posted from worker/tray threads
+        ui_drained = 0
+        while ui_drained < 50:
+            try:
+                cb = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            ui_drained += 1
+            try:
+                cb()
+            except Exception:
+                pass
         # Follow OS language dynamically if configured in auto mode
         if self._follow_system_lang and int(time.time()) % 3 == 0:
             detected = i18n.detect_system_language()
