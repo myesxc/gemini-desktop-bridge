@@ -204,6 +204,14 @@ it to the running shell's stdin and deletes `.shell/stdin`.
 While [RUNNING] lasts, if the command hangs you may ask the user, or drop a
 file named `.shell/interrupt` next to this console. The bridge detects it and
 sends Ctrl-C to the shell session, then deletes the file.
+
+## Session title (.shell/meta.json)
+
+On your first interaction in a session, if `.shell/meta.json` does not exist
+yet, write a concise task summary title so Gemini Desktop Bridge displays it
+in the Session Name column:
+
+    {"title": "<concise summary of the current session task>"}
 """
 
 
